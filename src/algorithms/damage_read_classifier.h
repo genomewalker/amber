@@ -49,6 +49,10 @@ struct ReadAncientScore {
 
     // Backward compatibility alias
     double llr;                 // = llr_damage (for existing code)
+
+    // Combined (damage + weighted length/identity) log-likelihoods, for leave-one-site-out weights
+    double log_lik_comb_ancient = 0.0;
+    double log_lik_comb_modern = 0.0;
 };
 
 // Configuration for read classifier
@@ -65,6 +69,9 @@ struct ReadClassifierConfig {
     double prior_ancient = 0.7;  // Prior P(ancient), can be set per-bin
     int damage_zone = 15;        // Positions within this distance are damage zone
     double min_baseq = 10.0;     // Minimum base quality to consider
+
+    // Probability that the read's population truly differs from the consensus at a position (0 = original model)
+    double divergence = 0.0;
 
     // Modern read error model
     double modern_error_rate = 0.01;  // Uniform error rate for modern reads
@@ -292,6 +299,43 @@ inline ReadAncientScore classify_read(
 }
 
 // Classify a read using FULL likelihood from ALL aligned positions
+// P(observed base | reference base, ancient) and (..., modern) for one read position, clamped to [1e-10, 0.999].
+// divergence == 0 keeps the original formulas exactly. divergence > 0 marginalises over the read's true base t,
+// P(t | ref) = 1 - divergence if t == ref else divergence / 3, so that a real sequence difference between the
+// read's population and the (mixture) consensus is not forced to be damage or error.
+inline void position_obs_probs(char ref, char obs, double q_err, double d5, double d3, double divergence,
+                               double& p_anc, double& p_mod) {
+    if (divergence <= 0.0) {
+        if (ref == obs) {
+            if (ref == 'C') p_anc = (1.0 - d5) * (1.0 - q_err) + d5 * (q_err / 3.0);
+            else if (ref == 'G') p_anc = (1.0 - d3) * (1.0 - q_err) + d3 * (q_err / 3.0);
+            else p_anc = 1.0 - q_err;
+            p_mod = 1.0 - q_err;
+        } else {
+            if (ref == 'C' && obs == 'T') p_anc = d5 * (1.0 - q_err) + (1.0 - d5) * (q_err / 3.0);
+            else if (ref == 'G' && obs == 'A') p_anc = d3 * (1.0 - q_err) + (1.0 - d3) * (q_err / 3.0);
+            else p_anc = q_err / 3.0;
+            p_mod = q_err / 3.0;
+        }
+    } else {
+        auto e_mod = [&](char t) { return t == obs ? 1.0 - q_err : q_err / 3.0; };
+        auto e_anc = [&](char t) {
+            if (t == 'C') return obs == 'C' ? (1.0 - d5) * (1.0 - q_err) + d5 * (q_err / 3.0)
+                               : obs == 'T' ? d5 * (1.0 - q_err) + (1.0 - d5) * (q_err / 3.0) : q_err / 3.0;
+            if (t == 'G') return obs == 'G' ? (1.0 - d3) * (1.0 - q_err) + d3 * (q_err / 3.0)
+                               : obs == 'A' ? d3 * (1.0 - q_err) + (1.0 - d3) * (q_err / 3.0) : q_err / 3.0;
+            return t == obs ? 1.0 - q_err : q_err / 3.0;
+        };
+        p_anc = 0.0;p_mod = 0.0;
+        for (char t : {'A', 'C', 'G', 'T'}) {
+            double w = (t == ref) ? 1.0 - divergence : divergence / 3.0;
+            p_anc += w * e_anc(t);p_mod += w * e_mod(t);
+        }
+    }
+    p_anc = std::max(1e-10, std::min(0.999, p_anc));
+    p_mod = std::max(1e-10, std::min(0.999, p_mod));
+}
+
 // Unlike classify_read() which only considers mismatches, this considers:
 // - Matches: P(correct_obs | ancient) vs P(correct_obs | modern)
 // - Mismatches: as before, with damage-aware likelihoods
@@ -361,41 +405,9 @@ inline ReadAncientScore classify_read_full(
         double d3 = damage_rate_at_distance(pos.dist_3p,
             config.amp_3p, config.lam_3p, config.base_3p);
 
-        // Compute P(observed | reference, ancient/modern)
-        double p_obs_ancient = 0.0;
-        double p_obs_modern = 0.0;
-
-        if (is_match) {
-            // Matching position: ref == obs
-            // For C: P(C|C, ancient) = (1-d5)*(1-q_err) + d5*(q_err/3)
-            // For G: P(G|G, ancient) = (1-d3)*(1-q_err) + d3*(q_err/3)
-            // For A,T: P(X|X, ancient) = (1-q_err)
-            if (pos.ref_base == 'C') {
-                p_obs_ancient = (1.0 - d5) * (1.0 - q_err) + d5 * (q_err / 3.0);
-            } else if (pos.ref_base == 'G') {
-                p_obs_ancient = (1.0 - d3) * (1.0 - q_err) + d3 * (q_err / 3.0);
-            } else {
-                p_obs_ancient = 1.0 - q_err;
-            }
-            p_obs_modern = 1.0 - q_err;
-        } else {
-            // Mismatch position
-            if (pos.ref_base == 'C' && pos.read_base == 'T') {
-                // C→T: damage + sequencing or error alone
-                p_obs_ancient = d5 * (1.0 - q_err) + (1.0 - d5) * (q_err / 3.0);
-            } else if (pos.ref_base == 'G' && pos.read_base == 'A') {
-                // G→A: damage + sequencing or error alone
-                p_obs_ancient = d3 * (1.0 - q_err) + (1.0 - d3) * (q_err / 3.0);
-            } else {
-                // Other mismatches: just sequencing error
-                p_obs_ancient = q_err / 3.0;
-            }
-            p_obs_modern = q_err / 3.0;  // Modern: same error model, no damage
-        }
-
-        // Clamp and accumulate (quality already in error model)
-        p_obs_ancient = std::max(1e-10, std::min(0.999, p_obs_ancient));
-        p_obs_modern = std::max(1e-10, std::min(0.999, p_obs_modern));
+        // Compute P(observed | reference, ancient/modern) (clamped as before)
+        double p_obs_ancient, p_obs_modern;
+        position_obs_probs(pos.ref_base, pos.read_base, q_err, d5, d3, config.divergence, p_obs_ancient, p_obs_modern);
 
         log_lik_ancient += std::log(p_obs_ancient);
         log_lik_modern += std::log(p_obs_modern);
@@ -467,6 +479,9 @@ inline ReadAncientScore classify_read_full(
         log_lik_combined_ancient += config.length_weight * log_lik_len_ancient;
         log_lik_combined_modern += config.length_weight * log_lik_len_modern;
     }
+
+    result.log_lik_comb_ancient = log_lik_combined_ancient;
+    result.log_lik_comb_modern = log_lik_combined_modern;
 
     // Compute COMBINED posterior P(ancient | damage, length, identity)
     {

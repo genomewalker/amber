@@ -75,6 +75,9 @@ struct DeconvolveConfig {
     bool write_read_pools = false;
     double ancient_bam_threshold = 0.8;
     bool strict_channels = false;
+    double divergence = 0.0;
+    bool leave_one_site_out = false;
+    bool em_unweighted = false;
 };
 
 static void write_damage_profile(const std::string &filename, const DamageAnalysis &analysis) {
@@ -215,6 +218,12 @@ int run_deconvolver(int argc, char** argv) {
             config.ancient_bam_threshold = std::stod(argv[++i]);
         } else if (arg == "--strict-channels") {
             config.strict_channels = true;
+        } else if (arg == "--divergence" && i + 1 < argc) {
+            config.divergence = std::stod(argv[++i]);
+        } else if (arg == "--leave-one-site-out") {
+            config.leave_one_site_out = true;
+        } else if (arg == "--em-unweighted") {
+            config.em_unweighted = true;
         }
     }
 
@@ -361,6 +370,9 @@ int run_deconvolver(int argc, char** argv) {
         deconv_config.p_modern_hard = config.modern_bam_threshold;
         deconv_config.p_ancient_hard = config.ancient_bam_threshold;
         deconv_config.strict_channels = config.strict_channels;
+        deconv_config.divergence = config.divergence;
+        deconv_config.leave_one_site_out = config.leave_one_site_out;
+        deconv_config.em_unweighted = config.em_unweighted;
 
         #pragma omp for schedule(dynamic, 50)
         for (size_t ci = 0; ci < contigs.size(); ci++) {

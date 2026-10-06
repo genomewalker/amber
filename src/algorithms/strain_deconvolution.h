@@ -79,6 +79,10 @@ struct DeconvolutionConfig {
     double prior_ancient = 0.5;      // Initial prior P(ancient) - 0.5 is uninformative
     double prior_min = 0.1;          // Minimum adaptive prior (allow full range)
     double prior_max = 0.9;          // Maximum adaptive prior
+    // Opt-in model corrections (defaults reproduce the original output)
+    double divergence = 0.0;         // P(read population base != neutral consensus) per site in the read likelihood
+    bool leave_one_site_out = false; // consensus weight at a site excludes that site's own likelihood term
+    bool em_unweighted = false;      // pi M-step = mean p_ancient (no damage-zone weights), clamped to [1e-6, 1-1e-6]
 
     // Experimental: disable damage model in consensus building
     bool raw_consensus = false;      // If true, use simple error model (no damage) for ancient consensus
@@ -714,6 +718,7 @@ inline DeconvolutionResult deconvolve_contig(
     rc_config.damage_zone = damage_zone;
     rc_config.prior_ancient = config.prior_ancient;  // Use config prior (default: 0.5)
     rc_config.min_baseq = config.min_baseq;
+    rc_config.divergence = config.divergence;
 
     // Length model parameters
     rc_config.use_length_model = config.use_length_model;
@@ -1123,12 +1128,13 @@ inline DeconvolutionResult deconvolve_contig(
         double sum_p = 0.0;
         double sum_weight = 0.0;
         for (const auto& rd : read_data) {
-            double weight = 1.0 + 0.1 * rd.score.damage_zone_positions;
+            double weight = config.em_unweighted ? 1.0 : 1.0 + 0.1 * rd.score.damage_zone_positions;
             sum_p += weight * rd.score.p_ancient;
             sum_weight += weight;
         }
         double new_prior = sum_p / std::max(1.0, sum_weight);
-        new_prior = std::max(config.prior_min, std::min(config.prior_max, new_prior));
+        new_prior = config.em_unweighted ? std::clamp(new_prior, 1e-6, 1.0 - 1e-6)
+                                         : std::max(config.prior_min, std::min(config.prior_max, new_prior));
 
         // M-step: re-estimate damage params from weighted reads
         double old_amp5 = rc_config.amp_5p, old_amp3 = rc_config.amp_3p;
@@ -1344,7 +1350,6 @@ inline DeconvolutionResult deconvolve_contig(
         for (const auto& [end, rd_idx] : active_by_end) {
             const ReadData& rd = read_data[rd_idx];
             double p_anc = rd.score.p_ancient;
-            double p_mod = 1.0 - p_anc;
 
             int offset = pos - rd.start_pos;
             if (offset < 0 || offset >= static_cast<int>(rd.observations.size())) continue;
@@ -1355,6 +1360,20 @@ inline DeconvolutionResult deconvolve_contig(
 
             double q_err = phred_to_error_prob(obs.qual);
             q_err = std::max(0.001, std::min(0.5, q_err));
+
+            // Leave-one-site-out: remove this site's own term (as the classifier computed it against the neutral
+            // consensus) from the read's combined log-likelihoods, so the base being called does not set its weight.
+            if (config.leave_one_site_out && config.use_full_likelihood && neutral_consensus[pos] != 'N') {
+                double la, lm;
+                position_obs_probs(neutral_consensus[pos], "ACGT"[obs.obs_idx], q_err,
+                    damage_rate_at_distance(obs.dist_5p, rc_config.amp_5p, rc_config.lam_5p, rc_config.base_5p),
+                    damage_rate_at_distance(obs.dist_3p, rc_config.amp_3p, rc_config.lam_3p, rc_config.base_3p),
+                    rc_config.divergence, la, lm);
+                double z = std::log(rc_config.prior_ancient) - std::log(1.0 - rc_config.prior_ancient)
+                         + (rd.score.log_lik_comb_ancient - std::log(la)) - (rd.score.log_lik_comb_modern - std::log(lm));
+                p_anc = std::clamp(1.0 / (1.0 + std::exp(-z)), 1e-6, 1.0 - 1e-6);
+            }
+            double p_mod = 1.0 - p_anc;
 
             bool is_interior = (obs.dist_5p > zone_5p && obs.dist_3p > zone_3p);
             has_damage_zone_read |= !is_interior;
