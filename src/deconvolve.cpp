@@ -70,6 +70,11 @@ struct DeconvolveConfig {
     // Modern read BAM output
     bool write_modern_bam = false;
     double modern_bam_threshold = 0.2;
+
+    // Both read pools (ancient_reads.bam, modern_reads.bam) and strict channels
+    bool write_read_pools = false;
+    double ancient_bam_threshold = 0.8;
+    bool strict_channels = false;
 };
 
 static void write_damage_profile(const std::string &filename, const DamageAnalysis &analysis) {
@@ -204,6 +209,12 @@ int run_deconvolver(int argc, char** argv) {
             config.write_modern_bam = true;
         } else if (arg == "--modern-bam-threshold" && i + 1 < argc) {
             config.modern_bam_threshold = std::stod(argv[++i]);
+        } else if (arg == "--write-read-pools") {
+            config.write_read_pools = true;
+        } else if (arg == "--ancient-bam-threshold" && i + 1 < argc) {
+            config.ancient_bam_threshold = std::stod(argv[++i]);
+        } else if (arg == "--strict-channels") {
+            config.strict_channels = true;
         }
     }
 
@@ -211,6 +222,20 @@ int run_deconvolver(int argc, char** argv) {
     if (config.contigs_file.empty() || config.bam_file.empty()) {
         std::cerr << "Error: --contigs and --bam are required\n";
         return 1;
+    }
+
+    // Without an index every contig query returns nothing and all reads go unclassified: refuse to run.
+    {
+        samFile* sf = sam_open(config.bam_file.c_str(), "r");
+        hts_idx_t* idx = sf ? sam_index_load(sf, config.bam_file.c_str()) : nullptr;
+        if (!sf || !idx) {
+            std::cerr << "Error: cannot open " << config.bam_file << (sf ? " index (.bai/.csi next to the BAM path as given; symlinks need their own index)" : "") << "\n";
+            if (idx) hts_idx_destroy(idx);
+            if (sf) sam_close(sf);
+            return 1;
+        }
+        hts_idx_destroy(idx);
+        sam_close(sf);
     }
 
     // Validate library type
@@ -332,8 +357,10 @@ int run_deconvolver(int argc, char** argv) {
         deconv_config.auto_estimate_params = config.auto_estimate_params;
         deconv_config.prior_ancient = config.prior_ancient;
         deconv_config.write_position_stats = config.write_position_stats;
-        deconv_config.write_read_classifications = config.write_modern_bam;
+        deconv_config.write_read_classifications = config.write_modern_bam || config.write_read_pools;
         deconv_config.p_modern_hard = config.modern_bam_threshold;
+        deconv_config.p_ancient_hard = config.ancient_bam_threshold;
+        deconv_config.strict_channels = config.strict_channels;
 
         #pragma omp for schedule(dynamic, 50)
         for (size_t ci = 0; ci < contigs.size(); ci++) {
@@ -351,39 +378,41 @@ int run_deconvolver(int argc, char** argv) {
         sam_close(t_sf);
     }
 
-    // Write modern reads BAM (second pass)
-    if (config.write_modern_bam) {
-        log.info("Writing modern reads BAM (p_ancient <= " +
-                 std::to_string(config.modern_bam_threshold) + ")...");
-
-        std::unordered_set<std::string> modern_qnames;
-        for (size_t ci = 0; ci < results.size(); ci++)
-            for (const auto& qn : results[ci].deconv.modern_read_names)
-                modern_qnames.insert(qn);
-
-        log.info("Modern read qnames collected: " + std::to_string(modern_qnames.size()));
+    // Write read pools (second pass over the input): modern_reads.bam (p_ancient <= modern threshold) with
+    // --write-modern-bam or --write-read-pools; ancient_reads.bam (p_ancient >= ancient threshold) with --write-read-pools.
+    // A name classified on any processed contig selects all of that read's records.
+    if (config.write_modern_bam || config.write_read_pools) {
+        std::unordered_set<std::string> modern_qnames, ancient_qnames;
+        for (size_t ci = 0; ci < results.size(); ci++) {
+            for (const auto& qn : results[ci].deconv.modern_read_names) modern_qnames.insert(qn);
+            for (const auto& qn : results[ci].deconv.ancient_read_names) ancient_qnames.insert(qn);
+        }
+        log.info("Read pools: modern (p_ancient <= " + std::to_string(config.modern_bam_threshold) + ") " +
+                 std::to_string(modern_qnames.size()) + " names, ancient (p_ancient >= " +
+                 std::to_string(config.ancient_bam_threshold) + ") " + std::to_string(ancient_qnames.size()) + " names");
 
         samFile* in_sf  = sam_open(config.bam_file.c_str(), "r");
         bam_hdr_t* in_hdr = sam_hdr_read(in_sf);
-        std::string out_bam_path = config.output_dir + "/modern_reads.bam";
-        samFile* out_sf = sam_open(out_bam_path.c_str(), "wb");
-        sam_hdr_write(out_sf, in_hdr);
-
+        samFile* mod_sf = sam_open((config.output_dir + "/modern_reads.bam").c_str(), "wb");
+        samFile* anc_sf = config.write_read_pools ? sam_open((config.output_dir + "/ancient_reads.bam").c_str(), "wb") : nullptr;
+        if (sam_hdr_write(mod_sf, in_hdr) < 0 || (anc_sf && sam_hdr_write(anc_sf, in_hdr) < 0)) {
+            std::cerr << "Error: cannot write read pool BAMs in " << config.output_dir << "\n";
+            return 1;
+        }
         bam1_t* b2 = bam_init1();
-        size_t written = 0;
+        size_t n_mod = 0, n_anc = 0;
         while (sam_read1(in_sf, in_hdr, b2) >= 0) {
-            if (modern_qnames.count(std::string(bam_get_qname(b2)))) {
-                sam_write1(out_sf, in_hdr, b2);
-                written++;
-            }
+            const std::string qn(bam_get_qname(b2));
+            if (modern_qnames.count(qn)) { sam_write1(mod_sf, in_hdr, b2); n_mod++; }
+            else if (anc_sf && ancient_qnames.count(qn)) { sam_write1(anc_sf, in_hdr, b2); n_anc++; }
         }
         bam_destroy1(b2);
         bam_hdr_destroy(in_hdr);
         sam_close(in_sf);
-        sam_close(out_sf);
-
-        log.metric("Modern reads written to BAM", (int)written);
-        log.info("Output: " + out_bam_path);
+        sam_close(mod_sf);
+        if (anc_sf) sam_close(anc_sf);
+        log.metric("Modern pool records written", (int)n_mod);
+        if (config.write_read_pools) log.metric("Ancient pool records written", (int)n_anc);
     }
 
     // Write results

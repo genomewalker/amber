@@ -68,6 +68,10 @@ struct DeconvolutionConfig {
     double min_modern_fraction = 0.05;  // Only output modern if fraction >= this
     bool write_position_stats = false;
     bool write_read_classifications = false;
+    // Strict channels: a channel without its own evidence reports N (no neutral/reference fill), and the modern
+    // channel, like the ancient one, prefers interior-only evidence so terminal C->T/G->A from partly damaged
+    // reads cannot enter it.
+    bool strict_channels = false;
 
     // Advanced classification options
     int em_iterations = 1;           // EM iterations for adaptive prior (1=single pass)
@@ -201,6 +205,7 @@ struct DeconvolutionResult {
 
     std::vector<PositionStat> position_stats;  // populated iff write_position_stats=true
     std::vector<std::string> modern_read_names;  // populated iff write_read_classifications=true
+    std::vector<std::string> ancient_read_names; // populated iff write_read_classifications=true
 };
 
 // Compute optimal thresholds from p_ancient histogram using valley detection
@@ -1265,6 +1270,8 @@ inline DeconvolutionResult deconvolve_contig(
         len_bin = std::min(len_bin, DeconvolutionResult::LENGTH_BINS - 1);
         if (p >= config.p_ancient_hard) {
             result.length_hist_ancient[len_bin]++;
+            if (config.write_read_classifications)
+                result.ancient_read_names.emplace_back(bam_get_qname(rd.read));
         } else if (p <= config.p_modern_hard) {
             result.length_hist_modern[len_bin]++;
             if (config.write_read_classifications)
@@ -1300,10 +1307,11 @@ inline DeconvolutionResult deconvolve_contig(
 
         if (active_by_end.empty()) {
             result.positions_neither++;
-            // Fall back to original sequence for both consensuses
-            result.ancient_raw[pos] = sequence[pos];
-            result.ancient_consensus[pos] = sequence[pos];
-            result.modern_consensus[pos] = sequence[pos];
+            // Fall back to original sequence for both consensuses (strict: no evidence -> N)
+            const char fill = config.strict_channels ? 'N' : sequence[pos];
+            result.ancient_raw[pos] = fill;
+            result.ancient_consensus[pos] = fill;
+            result.modern_consensus[pos] = fill;
             continue;
         }
 
@@ -1323,6 +1331,8 @@ inline DeconvolutionResult deconvolve_contig(
         // Interior-only accumulators for ancient (damage-free positions)
         std::array<double, 4> ancient_interior_lik = {0.0, 0.0, 0.0, 0.0};
         double w_ancient_interior = 0.0;
+        std::array<double, 4> modern_interior_lik = {0.0, 0.0, 0.0, 0.0};
+        double w_modern_interior = 0.0;
 
         float anc_posterior_best = 0.0f, mod_posterior_best = 0.0f;
         bool anc_fallback = false, mod_fallback = false;
@@ -1414,7 +1424,9 @@ inline DeconvolutionResult deconvolve_contig(
                 for (int g = 0; g < 4; g++) {
                     double p_obs_given_g = (g == obs.obs_idx) ? (1.0 - q_err) : (q_err / 3.0);
                     modern_lik[g] += p_mod * std::log(std::max(kEps, p_obs_given_g));
+                    if (is_interior) modern_interior_lik[g] += p_mod * std::log(std::max(kEps, p_obs_given_g));
                 }
+                if (is_interior) w_modern_interior += p_mod;
             }
         }
 
@@ -1455,7 +1467,7 @@ inline DeconvolutionResult deconvolve_contig(
         }
 
         // Fallback for ancient: use neutral consensus (NOT modern!)
-        if (!ancient_called && neutral_consensus[pos] != 'N') {
+        if (!ancient_called && !config.strict_channels && neutral_consensus[pos] != 'N') {
             result.ancient_raw[pos] = neutral_consensus[pos];
             result.ancient_consensus[pos] = neutral_consensus[pos];
             ancient_called = true;
@@ -1465,12 +1477,14 @@ inline DeconvolutionResult deconvolve_contig(
 
         // === CALL MODERN CONSENSUS ===
         bool modern_called = false;
-        if (w_modern_total >= config.min_modern_depth) {
-            double max_mod = *std::max_element(modern_lik.begin(), modern_lik.end());
+        const bool mod_interior = config.strict_channels && w_modern_interior >= kMinEffDepth;
+        const std::array<double, 4>& mod_lik = mod_interior ? modern_interior_lik : modern_lik;
+        if ((mod_interior ? w_modern_interior : w_modern_total) >= config.min_modern_depth) {
+            double max_mod = *std::max_element(mod_lik.begin(), mod_lik.end());
             std::array<double, 4> post_mod;
             double sum_mod = 0.0;
             for (int g = 0; g < 4; g++) {
-                post_mod[g] = std::exp(modern_lik[g] - max_mod);
+                post_mod[g] = std::exp(mod_lik[g] - max_mod);
                 sum_mod += post_mod[g];
             }
             int best_mod = 0;
@@ -1488,7 +1502,7 @@ inline DeconvolutionResult deconvolve_contig(
 
         // Fallback for modern: use neutral consensus (NOT ancient!)
         // This is the key change - NO coupling between consensuses
-        if (!modern_called && neutral_consensus[pos] != 'N') {
+        if (!modern_called && !config.strict_channels && neutral_consensus[pos] != 'N') {
             result.modern_consensus[pos] = neutral_consensus[pos];
             modern_called = true;
             mod_fallback = true;
@@ -1504,17 +1518,18 @@ inline DeconvolutionResult deconvolve_contig(
             }
         } else if (!ancient_called && !modern_called) {
             result.positions_neither++;
-            // Ultimate fallback: original sequence
-            result.ancient_raw[pos] = sequence[pos];
-            result.ancient_consensus[pos] = sequence[pos];
-            result.modern_consensus[pos] = sequence[pos];
+            // Ultimate fallback: original sequence (strict: N)
+            const char fill = config.strict_channels ? 'N' : sequence[pos];
+            result.ancient_raw[pos] = fill;
+            result.ancient_consensus[pos] = fill;
+            result.modern_consensus[pos] = fill;
         } else if (!ancient_called) {
-            // Modern called but ancient not - use original for ancient
-            result.ancient_raw[pos] = sequence[pos];
-            result.ancient_consensus[pos] = sequence[pos];
+            // Modern called but ancient not - use original for ancient (strict: N)
+            result.ancient_raw[pos] = config.strict_channels ? 'N' : sequence[pos];
+            result.ancient_consensus[pos] = result.ancient_raw[pos];
         } else if (!modern_called) {
-            // Ancient called but modern not - use original for modern
-            result.modern_consensus[pos] = sequence[pos];
+            // Ancient called but modern not - use original for modern (strict: N)
+            result.modern_consensus[pos] = config.strict_channels ? 'N' : sequence[pos];
         }
 
         if (config.write_position_stats && (w_ancient_total > 0.0 || w_modern_total > 0.0)) {
