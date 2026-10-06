@@ -83,6 +83,11 @@ struct DeconvolutionConfig {
     double divergence = 0.0;         // P(read population base != neutral consensus) per site in the read likelihood
     bool leave_one_site_out = false; // consensus weight at a site excludes that site's own likelihood term
     bool em_unweighted = false;      // pi M-step = mean p_ancient (no damage-zone weights), clamped to [1e-6, 1-1e-6]
+    bool fixed_damage = false;       // hold the input damage model fixed (no re-estimation inside the EM)
+    bool pair_molecule = false;      // a read pair (both mates on this contig) is one molecule: one posterior, one
+                                     // likelihood term per locus, one consensus vote per locus, one EM unit
+    bool loo_prior_fallback = false; // leave-one-site-out weight = prior when no other damage-model position remains
+    bool report_loglik = false;      // stderr: per-contig log marginal likelihood and leave-one-site-out counts
 
     // Experimental: disable damage model in consensus building
     bool raw_consensus = false;      // If true, use simple error model (no damage) for ancient consensus
@@ -1072,8 +1077,75 @@ inline DeconvolutionResult deconvolve_contig(
         }
     };
 
+    // Molecule pairing (--pair-molecule): R1 and R2 records of one placement (same qname, same mate coordinates)
+    std::vector<int> mate(read_data.size(), -1);
+    std::vector<char> is_r1(read_data.size(), 0);
+    if (config.pair_molecule) {
+        std::unordered_map<std::string, std::vector<int>> by_key;
+        for (int i = 0; i < static_cast<int>(read_data.size()); i++) {
+            const bam1_t* b = read_data[i].read;
+            if (!(b->core.flag & BAM_FPAIRED) || b->core.mtid != b->core.tid) continue;
+            by_key[std::string(bam_get_qname(b)) + '|' + std::to_string(std::min(b->core.pos, b->core.mpos)) + '|' +
+                   std::to_string(std::max(b->core.pos, b->core.mpos))].push_back(i);
+        }
+        for (const auto& [k, v] : by_key) {
+            if (v.size() != 2) continue;
+            int a = v[0], c = v[1];
+            bool a1 = read_data[a].read->core.flag & BAM_FREAD1, c1 = read_data[c].read->core.flag & BAM_FREAD1;
+            if (a1 == c1) continue;
+            mate[a] = c;mate[c] = a;is_r1[a] = a1;is_r1[c] = c1;
+        }
+    }
+    // A position contributes a classifier term iff the classifier used it (neutral base, valid read base, baseq)
+    auto term_valid = [&](const ReadData& rd, int pos) {
+        int off = pos - rd.start_pos;
+        if (pos < 0 || pos >= len || off < 0 || off >= static_cast<int>(rd.observations.size())) return false;
+        const BaseObs& o = rd.observations[off];
+        return o.obs_idx >= 0 && o.qual >= config.min_baseq && neutral_consensus[pos] != 'N';
+    };
+    auto pos_term = [&](const ReadData& rd, int pos, double& la, double& lm) {
+        const BaseObs& o = rd.observations[pos - rd.start_pos];
+        double q = std::max(0.001, std::min(0.5, phred_to_error_prob(o.qual)));
+        position_obs_probs(neutral_consensus[pos], "ACGT"[o.obs_idx], q,
+            damage_rate_at_distance(o.dist_5p, rc_config.amp_5p, rc_config.lam_5p, rc_config.base_5p),
+            damage_rate_at_distance(o.dist_3p, rc_config.amp_3p, rc_config.lam_3p, rc_config.base_3p),
+            rc_config.divergence, la, lm);
+        la = std::log(la);lm = std::log(lm);
+    };
+    // Molecule likelihood = R1 combined (damage + length/identity of R1 only) + R2 damage terms, R2 terms at loci R1
+    // also covers removed (one term per locus). Both mates get the molecule posterior; hard counts are recomputed.
+    auto classify_units = [&](ReadClassifierConfig& rc) {
+        classify_all_reads_vs_neutral(rc);
+        if (!config.pair_molecule) return;
+        double lp = std::log(rc.prior_ancient) - std::log(1.0 - rc.prior_ancient);
+        for (int i = 0; i < static_cast<int>(read_data.size()); i++) {
+            if (mate[i] < 0 || !is_r1[i]) continue;
+            ReadData& r1 = read_data[i];ReadData& r2 = read_data[mate[i]];
+            double oa = 0.0, om = 0.0;int on = 0;
+            for (int pos = r2.start_pos; pos < r2.start_pos + static_cast<int>(r2.observations.size()); pos++) {
+                if (!term_valid(r2, pos) || !term_valid(r1, pos)) continue;
+                double la, lm;pos_term(r2, pos, la, lm);oa += la;om += lm;on++;
+            }
+            double La = r1.score.log_lik_comb_ancient + r2.score.log_lik_dmg_ancient - oa;
+            double Lm = r1.score.log_lik_comb_modern + r2.score.log_lik_dmg_modern - om;
+            int n = r1.score.n_terms + r2.score.n_terms - on;
+            double p = std::clamp(1.0 / (1.0 + std::exp(-(lp + La - Lm))), 1e-6, 1.0 - 1e-6);
+            for (ReadData* r : {&r1, &r2}) {
+                r->score.p_ancient = p;r->score.log_lik_comb_ancient = La;r->score.log_lik_comb_modern = Lm;r->score.n_terms = n;
+            }
+        }
+        all_p_ancient.clear();
+        result.ancient_reads_hard = 0;result.modern_reads_hard = 0;result.ambiguous_reads = 0;
+        for (const auto& rd : read_data) {
+            all_p_ancient.push_back(rd.score.p_ancient);
+            if (rd.score.p_ancient >= config.p_ancient_hard) result.ancient_reads_hard++;
+            else if (rd.score.p_ancient <= config.p_modern_hard) result.modern_reads_hard++;
+            else result.ambiguous_reads++;
+        }
+    };
+
     // Step 1b: Initial classification AGAINST NEUTRAL CONSENSUS
-    classify_all_reads_vs_neutral(rc_config);
+    classify_units(rc_config);
 
     // Weighted damage re-estimation from classified reads.
     // Accumulates Σ p_ancient(r) * obs at each terminal position, re-fits
@@ -1127,8 +1199,10 @@ inline DeconvolutionResult deconvolve_contig(
         // M-step: update mixture fraction π
         double sum_p = 0.0;
         double sum_weight = 0.0;
-        for (const auto& rd : read_data) {
-            double weight = config.em_unweighted ? 1.0 : 1.0 + 0.1 * rd.score.damage_zone_positions;
+        for (size_t ri = 0; ri < read_data.size(); ri++) {
+            const auto& rd = read_data[ri];
+            double weight = (config.em_unweighted ? 1.0 : 1.0 + 0.1 * rd.score.damage_zone_positions)
+                          * (config.pair_molecule && mate[ri] >= 0 ? 0.5 : 1.0);
             sum_p += weight * rd.score.p_ancient;
             sum_weight += weight;
         }
@@ -1138,20 +1212,31 @@ inline DeconvolutionResult deconvolve_contig(
 
         // M-step: re-estimate damage params from weighted reads
         double old_amp5 = rc_config.amp_5p, old_amp3 = rc_config.amp_3p;
-        reestimate_damage();
+        if (!config.fixed_damage) reestimate_damage();
         double amp_change = std::max(std::abs(rc_config.amp_5p - old_amp5),
                                      std::abs(rc_config.amp_3p - old_amp3));
 
         // Convergence: both π and damage amplitude have stabilised
         double prior_change = std::abs(new_prior - rc_config.prior_ancient);
         rc_config.prior_ancient = new_prior;
-        classify_all_reads_vs_neutral(rc_config);
+        classify_units(rc_config);
         result.em_iterations_used = em_iter + 1;
         result.final_prior = new_prior;
 
         if (prior_change < 0.01 && amp_change < 0.005) {
             break;
         }
+    }
+
+    if (config.report_loglik) {
+        // Log marginal likelihood over independent units (molecules; a pair counted once) at the final eta
+        double ll = 0.0, eta = rc_config.prior_ancient;long n = 0;
+        for (int i = 0; i < static_cast<int>(read_data.size()); i++) {
+            if (mate[i] >= 0 && !is_r1[i]) continue;
+            double a = std::log(eta) + read_data[i].score.log_lik_comb_ancient, m = std::log(1.0 - eta) + read_data[i].score.log_lik_comb_modern;
+            ll += std::max(a, m) + std::log1p(std::exp(-std::abs(a - m)));n++;
+        }
+        fprintf(stderr, "LOGLIK\t%s\t%.6f\t%ld\t%.6f\n", contig_name.c_str(), ll, n, eta);
     }
 
     if (!all_p_ancient.empty()) {
@@ -1292,6 +1377,7 @@ inline DeconvolutionResult deconvolve_contig(
         return a.start_pos < b.start_pos;
     });
 
+    long loo_votes = 0, loo_fallback = 0;
     // =========================================================================
     // Step 2: Build two consensus sequences using sweep-line
     // Uses pre-extracted observations from Step 1 (no CIGAR re-parsing)
@@ -1363,6 +1449,13 @@ inline DeconvolutionResult deconvolve_contig(
 
             // Leave-one-site-out: remove this site's own term (as the classifier computed it against the neutral
             // consensus) from the read's combined log-likelihoods, so the base being called does not set its weight.
+            // One consensus vote per molecule locus: R2 does not vote where its R1 has a usable base
+            if (config.pair_molecule && mate[rd_idx] >= 0 && !is_r1[rd_idx]) {
+                const ReadData& r1 = read_data[mate[rd_idx]];
+                int o1 = pos - r1.start_pos;
+                if (o1 >= 0 && o1 < static_cast<int>(r1.observations.size()) && r1.observations[o1].obs_idx >= 0 &&
+                    r1.observations[o1].qual >= config.min_baseq) continue;
+            }
             if (config.leave_one_site_out && config.use_full_likelihood && neutral_consensus[pos] != 'N') {
                 double la, lm;
                 position_obs_probs(neutral_consensus[pos], "ACGT"[obs.obs_idx], q_err,
@@ -1372,6 +1465,8 @@ inline DeconvolutionResult deconvolve_contig(
                 double z = std::log(rc_config.prior_ancient) - std::log(1.0 - rc_config.prior_ancient)
                          + (rd.score.log_lik_comb_ancient - std::log(la)) - (rd.score.log_lik_comb_modern - std::log(lm));
                 p_anc = std::clamp(1.0 / (1.0 + std::exp(-z)), 1e-6, 1.0 - 1e-6);
+                loo_votes++;
+                if (config.loo_prior_fallback && rd.score.n_terms <= 1) { p_anc = rc_config.prior_ancient;loo_fallback++; }
             }
             double p_mod = 1.0 - p_anc;
 
@@ -1568,6 +1663,9 @@ inline DeconvolutionResult deconvolve_contig(
             result.position_stats.push_back(ps);
         }
     }
+
+    if (config.report_loglik && config.leave_one_site_out)
+        fprintf(stderr, "LOO\t%s\t%ld\t%ld\n", contig_name.c_str(), loo_votes, loo_fallback);
 
     // =========================================================================
     // Step 3: Polish ancient consensus (BF + interior veto + soft weights)

@@ -78,6 +78,10 @@ struct DeconvolveConfig {
     double divergence = 0.0;
     bool leave_one_site_out = false;
     bool em_unweighted = false;
+    bool fixed_damage = false;
+    bool pair_molecule = false;
+    bool loo_prior_fallback = false;
+    bool report_loglik = false;
 };
 
 static void write_damage_profile(const std::string &filename, const DamageAnalysis &analysis) {
@@ -224,6 +228,14 @@ int run_deconvolver(int argc, char** argv) {
             config.leave_one_site_out = true;
         } else if (arg == "--em-unweighted") {
             config.em_unweighted = true;
+        } else if (arg == "--fixed-damage") {
+            config.fixed_damage = true;
+        } else if (arg == "--pair-molecule") {
+            config.pair_molecule = true;
+        } else if (arg == "--loo-prior-fallback") {
+            config.loo_prior_fallback = true;
+        } else if (arg == "--report-loglik") {
+            config.report_loglik = true;
         }
     }
 
@@ -373,6 +385,10 @@ int run_deconvolver(int argc, char** argv) {
         deconv_config.divergence = config.divergence;
         deconv_config.leave_one_site_out = config.leave_one_site_out;
         deconv_config.em_unweighted = config.em_unweighted;
+        deconv_config.fixed_damage = config.fixed_damage;
+        deconv_config.pair_molecule = config.pair_molecule;
+        deconv_config.loo_prior_fallback = config.loo_prior_fallback;
+        deconv_config.report_loglik = config.report_loglik;
 
         #pragma omp for schedule(dynamic, 50)
         for (size_t ci = 0; ci < contigs.size(); ci++) {

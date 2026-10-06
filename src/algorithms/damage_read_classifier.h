@@ -53,6 +53,10 @@ struct ReadAncientScore {
     // Combined (damage + weighted length/identity) log-likelihoods, for leave-one-site-out weights
     double log_lik_comb_ancient = 0.0;
     double log_lik_comb_modern = 0.0;
+    // Damage-model-only log-likelihoods and the number of positions they sum over
+    double log_lik_dmg_ancient = 0.0;
+    double log_lik_dmg_modern = 0.0;
+    int n_terms = 0;
 };
 
 // Configuration for read classifier
@@ -411,6 +415,7 @@ inline ReadAncientScore classify_read_full(
 
         log_lik_ancient += std::log(p_obs_ancient);
         log_lik_modern += std::log(p_obs_modern);
+        result.n_terms++;
     }
 
     // Store damage-only LLR
@@ -480,6 +485,8 @@ inline ReadAncientScore classify_read_full(
         log_lik_combined_modern += config.length_weight * log_lik_len_modern;
     }
 
+    result.log_lik_dmg_ancient = log_lik_ancient;
+    result.log_lik_dmg_modern = log_lik_modern;
     result.log_lik_comb_ancient = log_lik_combined_ancient;
     result.log_lik_comb_modern = log_lik_combined_modern;
 
