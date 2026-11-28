@@ -761,6 +761,29 @@ static void dump_labels(const std::string& stage,
     for (size_t i = 0; i < lab.size(); i++) o << contigs[i].first << '\t' << lab[i] << '\n';
 }
 
+// Diagnostic: when AMBER_DUMP_DIR is set, write one encoder run's clustering embedding (emb_run<r>.f32: u32 n, u32 dim,
+// float32[n*dim], contig order as the dumps) and the exact edges given to its Leiden (edges_run<r>.bin: u32 m, then m
+// records of i32 u, i32 v, f32 w). One file pair per run, so concurrent runs never share a stream.
+static void dump_run_graph(int run, const std::vector<std::vector<float>>& emb,
+                           const std::vector<bin2::WeightedEdge>& edges) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::string tag = std::to_string(run + 1);
+    std::ofstream e(std::string(d) + "/emb_run" + tag + ".f32", std::ios::binary);
+    uint32_t n = static_cast<uint32_t>(emb.size()), dim = n ? static_cast<uint32_t>(emb[0].size()) : 0;
+    e.write(reinterpret_cast<const char*>(&n), 4);
+    e.write(reinterpret_cast<const char*>(&dim), 4);
+    for (const auto& r : emb) e.write(reinterpret_cast<const char*>(r.data()), 4 * r.size());
+    std::ofstream g(std::string(d) + "/edges_run" + tag + ".bin", std::ios::binary);
+    uint32_t m = static_cast<uint32_t>(edges.size());
+    g.write(reinterpret_cast<const char*>(&m), 4);
+    for (const auto& x : edges) {
+        g.write(reinterpret_cast<const char*>(&x.u), 4);
+        g.write(reinterpret_cast<const char*>(&x.v), 4);
+        g.write(reinterpret_cast<const char*>(&x.w), 4);
+    }
+}
+
 std::string check_bam_matches_contigs(
     const std::string& bam_path,
     const std::vector<std::pair<std::string, std::string>>& contigs) {
@@ -2271,6 +2294,7 @@ int run_bin2(const Bin2Config& config) {
         #pragma omp parallel for num_threads(R) schedule(static)
         for (int run = 0; run < R; ++run) {
             auto edges = build_knn_and_edges(all_embeddings[run]);
+            dump_run_graph(run, all_embeddings[run], edges);
             all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run],
                 "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R));
         }
