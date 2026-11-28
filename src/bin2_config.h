@@ -49,6 +49,7 @@ struct Bin2Config {
     int encoder_seed = 42;
     bool legacy_encoder_init = false;   // P0a off: Torch seeded only after encoder construction (pre-fix behaviour)
     bool legacy_encode_scaler = false;  // P0b off: inference view-0 maxima differ from training (pre-fix behaviour)
+    bool edge_mismatch_penalty = false; // opt-in damage/TNF mismatch edge penalty (bin2/clustering/edge_mismatch.h)
 
     // Misc flags
     bool verbose = false;

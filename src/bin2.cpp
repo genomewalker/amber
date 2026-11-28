@@ -28,6 +28,7 @@
 #include "bin2/clustering/consensus_knn.h"
 #include "bin2/clustering/hnsw_knn_index.h"
 #include "bin2/clustering/edge_weighter.h"
+#include "bin2/clustering/edge_mismatch.h"
 #include "bin2/damage_mask.h"
 #include "bin2/clustering/leiden_backend.h"
 #include "bin2/clustering/marker_index.h"
@@ -784,6 +785,44 @@ static void dump_run_graph(int run, const std::vector<std::vector<float>>& emb,
     }
 }
 
+// Diagnostic for --edge-mismatch-penalty, written only when AMBER_DUMP_DIR is set: the per-contig inputs of the rule
+// (mismatch_inputs.bin: u32 n, u32 has_terminal, [n x {u64 k, u64 n}] if has_terminal, u32 has_tnf, [n x 136 f32] if
+// has_tnf) and, per encoder run, one flag byte per dumped edge in edges_run<r>.bin order (mismatch_flags_run<r>.bin:
+// u32 m, m x u8, bits edge_mismatch::Flag).
+static void dump_mismatch_inputs(size_t n, const std::vector<bin2::edge_mismatch::Terminal>& term,
+                                 const std::vector<std::array<float, 136>>& tnf) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::ofstream o(std::string(d) + "/mismatch_inputs.bin", std::ios::binary);
+    uint32_t nn = static_cast<uint32_t>(n), ht = term.size() == n, hf = tnf.size() == n;
+    o.write(reinterpret_cast<const char*>(&nn), 4);
+    o.write(reinterpret_cast<const char*>(&ht), 4);
+    if (ht)
+        for (const auto& t : term) {
+            o.write(reinterpret_cast<const char*>(&t.k), 8);
+            o.write(reinterpret_cast<const char*>(&t.n), 8);
+        }
+    o.write(reinterpret_cast<const char*>(&hf), 4);
+    if (hf)
+        for (const auto& t : tnf) o.write(reinterpret_cast<const char*>(t.data()), 4 * 136);
+}
+
+static void dump_run_flags(int run, const std::vector<uint8_t>& flags) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::ofstream o(std::string(d) + "/mismatch_flags_run" + std::to_string(run + 1) + ".bin", std::ios::binary);
+    uint32_t m = static_cast<uint32_t>(flags.size());
+    o.write(reinterpret_cast<const char*>(&m), 4);
+    o.write(reinterpret_cast<const char*>(flags.data()), m);
+}
+
+static std::string mismatch_summary(const bin2::edge_mismatch::Stats& s) {
+    return "[edge-mismatch] edges " + std::to_string(s.edges) + ", damage " + std::to_string(s.damage) +
+           (s.damage_used ? "" : " (term off)") + ", tnf " + std::to_string(s.tnf) + (s.tnf_used ? "" : " (term off)") +
+           ", both " + std::to_string(s.both) + ", damage abstain " + std::to_string(s.damage_abstain) +
+           ", tnf median " + std::to_string(s.tnf_median) + " MAD " + std::to_string(s.tnf_mad);
+}
+
 std::string check_bam_matches_contigs(
     const std::string& bam_path,
     const std::vector<std::pair<std::string, std::string>>& contigs) {
@@ -1031,6 +1070,8 @@ int run_bin2(const Bin2Config& config) {
     // ========================================
     if (!config.embeddings_file.empty()) {
         log.info("Loading pre-computed embeddings from " + config.embeddings_file);
+        if (config.edge_mismatch_penalty)
+            log.info("--edge-mismatch-penalty is not applied with pre-computed embeddings (no damage/TNF inputs here)");
         auto [emb_names, embeddings] = load_embeddings_tsv(config.embeddings_file);
         if (embeddings.empty() || embeddings[0].empty()) {
             std::cerr << "Error: No embeddings loaded or empty dimensions\n";
@@ -2080,7 +2121,18 @@ int run_bin2(const Bin2Config& config) {
 
     // Helper 1: Build kNN graph and compute edges (THREAD-SAFE, expensive O(N log N))
     // Can be called in parallel for different embedding sets.
-    auto build_knn_and_edges = [&](const std::vector<std::vector<float>>& run_emb)
+    std::vector<bin2::edge_mismatch::Terminal> mm_term;
+    if (config.edge_mismatch_penalty) {
+        if (damage_profiles.size() == contigs.size())
+            for (const auto& d : damage_profiles)
+                mm_term.push_back({d.n_ct_5p[0] + d.n_ga_3p[0], d.n_opp_5p[0] + d.n_opp_3p[0]});
+        log.info(std::string("Edge mismatch penalty on: damage term ") + (mm_term.empty() ? "off (no damage profiles)" : "on") +
+                 ", TNF term on; z > 3 per term multiplies the edge weight by exp(-3)");
+        dump_mismatch_inputs(contigs.size(), mm_term, tnf_features);
+    }
+
+    auto build_knn_and_edges = [&](const std::vector<std::vector<float>>& run_emb,
+                                   std::vector<uint8_t>* mm_flags = nullptr)
         -> std::vector<bin2::WeightedEdge> {
         // Build kNN
         bin2::KnnConfig knn_config;
@@ -2122,6 +2174,9 @@ int run_bin2(const Bin2Config& config) {
                     e.w *= std::exp(-kSharedPenalty * n_shared);
             }
         }
+        if (config.edge_mismatch_penalty)
+            std::cerr << mismatch_summary(bin2::edge_mismatch::apply(run_edges, contigs.size(), mm_term, tnf_features,
+                                                                     mm_flags)) + "\n";
         return run_edges;
     };
 
@@ -2293,8 +2348,10 @@ int run_bin2(const Bin2Config& config) {
         omp_set_max_active_levels(1);
         #pragma omp parallel for num_threads(R) schedule(static)
         for (int run = 0; run < R; ++run) {
-            auto edges = build_knn_and_edges(all_embeddings[run]);
+            std::vector<uint8_t> mm_flags;
+            auto edges = build_knn_and_edges(all_embeddings[run], &mm_flags);
             dump_run_graph(run, all_embeddings[run], edges);
+            if (config.edge_mismatch_penalty) dump_run_flags(run, mm_flags);
             all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run],
                 "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R));
         }
@@ -2389,6 +2446,8 @@ int run_bin2(const Bin2Config& config) {
             log.info("SCG edge bonus: boosted " + std::to_string(n_boosted) +
                      " complementary, penalised " + std::to_string(n_penalised) + " shared-marker edges");
         }
+        if (config.edge_mismatch_penalty)
+            log.info(mismatch_summary(bin2::edge_mismatch::apply(edges, contigs.size(), mm_term, tnf_features)));
 
         // Leiden clustering
         std::unique_ptr<bin2::ILeidenBackend> backend;

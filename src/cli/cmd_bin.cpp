@@ -56,6 +56,8 @@ int cmd_bin(int argc, char** argv) {
                       << "  --encoder-seed N       Random seed for encoder initialisation and training (default: 42)\n"
                       << "  --legacy-encoder-init  Pre-fix order: seed Torch only after encoder construction\n"
                       << "  --legacy-encode-scaler Pre-fix inference scaling (view-0 maxima, epsilon inside sqrt)\n"
+                      << "  --edge-mismatch-penalty Down-weight clustering edges whose endpoints differ in terminal damage\n"
+                      << "                         or TNF (fixed rule, z > 3 per term -> weight x exp(-3); experimental)\n"
                       << "  --no-l2norm            Disable L2 normalization of embeddings\n\n"
                       << "Encoder:\n"
                       << "  --hidden-dim N         Encoder hidden layer size (default: 2048)\n"
@@ -199,6 +201,9 @@ int cmd_bin(int argc, char** argv) {
         }
         else if (arg == "--legacy-encode-scaler") {
             config.legacy_encode_scaler = true;
+        }
+        else if (arg == "--edge-mismatch-penalty") {
+            config.edge_mismatch_penalty = true;
         }
         else if (arg == "--no-l2norm") {
             config.l2_normalize = false;
