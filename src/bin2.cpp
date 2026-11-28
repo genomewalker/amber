@@ -2281,7 +2281,8 @@ int run_bin2(const Bin2Config& config) {
 
         auto run_result = run_backend->cluster(run_edges, static_cast<int>(contigs.size()), leiden_config);
         std::vector<int> run_labels = run_result.labels;
-        std::string tag = run_label.substr(run_label.size() - 3, 1);  // "Leiden run k/R" -> k
+        const size_t sp = run_label.rfind(' '), sl = run_label.rfind('/');
+        const std::string tag = run_label.substr(sp + 1, sl - sp - 1);  // "Leiden run k/R" -> k
         dump_labels("s1_restart_run" + tag, contigs, run_labels);
         const double t_cluster = secs_since(t_leiden);
 
