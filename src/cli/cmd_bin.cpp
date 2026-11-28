@@ -76,6 +76,11 @@ int cmd_bin(int argc, char** argv) {
                       << "  --no-damage-infonce    Disable damage-weighted InfoNCE loss (on by default)\n"
                       << "  --damage-lambda FLOAT  Attenuation strength (default: 0.5)\n"
                       << "  --damage-wmin FLOAT    Minimum negative weight (default: 0.5)\n"
+                      << "  --damage-push          Damage-mismatched negatives repelled harder (weight 1..1+lambda)\n"
+                      << "  --min-read-identity F  Coverage: skip reads with damage-masked identity < F (default: 0 = off)\n"
+                      << "  --coverage-weight M    Coverage per placement: all (default), zp (ZP tag weight), primary\n"
+                      << "  --damage-curve F[,F]   With --min-read-identity: subtract per-position damage posteriors\n"
+                      << "                         (damage_curve.py) instead of the 5-nt mask; one file per --bam, same order\n"
                       << "\n"
                       << "Leiden Restarts:\n"
                       << "  --leiden-restarts N    Seed sweep: run N Leiden restarts, take best SCG score\n"
@@ -216,6 +221,22 @@ int cmd_bin(int argc, char** argv) {
         }
         else if (arg == "--damage-wmin" && i + 1 < argc) {
             config.damage_wmin = std::stof(argv[++i]);
+        }
+        else if (arg == "--damage-push") {
+            config.damage_push = true;
+        }
+        else if (arg == "--coverage-weight" && i + 1 < argc) {
+            std::string m = argv[++i];
+            if (m == "all") config.coverage_mode = 0;
+            else if (m == "zp") config.coverage_mode = 1;
+            else if (m == "primary") config.coverage_mode = 2;
+            else { std::cerr << "--coverage-weight must be all, zp or primary\n"; return 1; }
+        }
+        else if (arg == "--min-read-identity" && i + 1 < argc) {
+            config.min_read_identity = std::stod(argv[++i]);
+        }
+        else if (arg == "--damage-curve" && i + 1 < argc) {
+            config.damage_curve = argv[++i];
         }
         else if (arg == "--leiden-restarts" && i + 1 < argc) {
             config.n_leiden_restarts = std::stoi(argv[++i]);

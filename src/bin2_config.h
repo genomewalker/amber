@@ -56,6 +56,10 @@ struct Bin2Config {
     bool use_damage_infonce = true;
     float damage_lambda = 0.5f;
     float damage_wmin = 0.5f;
+    bool damage_push = false;
+    double min_read_identity = 0.0;  // coverage: skip reads with 1 - NM/aligned_query_len below this (double end to end)
+    int coverage_mode = 0;           // coverage: 0 all placements, 1 ZP-weighted, 2 primary only
+    std::string damage_curve;        // coverage identity: per-position damage posteriors (comma list, one per BAM; empty = 5-nt mask)
 
     // Leiden restarts (seed sweep)
     int n_leiden_restarts = 25;

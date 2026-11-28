@@ -366,6 +366,7 @@ public:
         bool use_damage_infonce = false;  // Use damage-weighted negative pairs
         float damage_lambda = 0.5f;       // Max attenuation strength (0.4-0.6)
         float damage_wmin = 0.5f;         // Minimum negative weight (graph connectivity)
+        bool damage_push = false;         // Damage-mismatched negatives repelled harder (weight >1)
         // SCG hard negative mining (legacy: boosts denominator weight)
         bool use_scg_infonce = false;     // Boost SCG-sharing pairs as hard negatives
         float scg_boost = 2.0f;           // Multiplicative boost for shared-marker pairs
@@ -409,7 +410,7 @@ public:
     // Returns: (loss_scalar, accuracy_pct)
     std::pair<torch::Tensor, float> info_nce_loss(
         torch::Tensor features, int batch_size, int n_views,
-        bool need_acc = false, torch::Tensor damage_weights = {}) {
+        bool need_acc = false, torch::Tensor damage_weights = {}, torch::Tensor neg_log_weights = {}) {
 
         ensure_pos_idx(batch_size, n_views);
 
@@ -429,6 +430,11 @@ public:
         }
 
         sim.div_(config_.temperature);
+        // Denominator weights: exp(s/T + log w) = w*exp(s/T); same-contig view positives have w = 1 (log 0).
+        if (neg_log_weights.defined()) {
+            sim.view({n_views, batch_size, n_views, batch_size})
+               .add_(neg_log_weights.view({1, batch_size, 1, batch_size}));
+        }
         sim.fill_diagonal_(-1e9f);
 
         // Denominator: log(sum_{k≠i} exp(sim[i,k]))
@@ -450,6 +456,15 @@ public:
         return {loss, acc};
     }
 
+    // One line per training call when --damage-push is on: loss path and the off-diagonal denominator weights of the first batch.
+    static void log_push(const char* path, const torch::Tensor& log_w) {
+        auto w = log_w.exp();
+        auto off = ~torch::eye(w.size(0), torch::TensorOptions().dtype(torch::kBool).device(w.device()));
+        auto wo = w.masked_select(off);
+        std::cerr << "[AmberTrainer] damage-push active path=" << path << " mean=" << wo.mean().item<float>()
+                  << " max=" << wo.max().item<float>() << " frac_gt1=" << (wo > 1.0f).to(torch::kFloat).mean().item<float>() << "\n";
+    }
+
     // SupCon loss: multi-positive InfoNCE with SCG co-membership labels.
     // Positive set P(i) = view-positives ∪ co-genomic batch members.
     // Denominator excludes self + P(i) + any-shared-marker pairs.
@@ -459,7 +474,7 @@ public:
     std::pair<torch::Tensor, float> supcon_loss(
         torch::Tensor features, int batch_size, int n_views,
         const torch::Tensor& cog_bs, const torch::Tensor& excl_bs,
-        bool need_acc = false, torch::Tensor damage_weights = {}) {
+        bool need_acc = false, torch::Tensor damage_weights = {}, torch::Tensor neg_log_weights = {}) {
 
         int N = batch_size * n_views;
         ensure_pos_idx(batch_size, n_views);
@@ -502,7 +517,14 @@ public:
         // Per-sample log partition: logsumexp over eligible negatives.
         // Fallback: if all non-self entries are excluded (degenerate batch),
         // use the full unmasked row to avoid logsumexp(-1e9,...) = -1e9.
-        auto denom_sim = sim.masked_fill(excl_mask.to(torch::kBool), -1e9f);
+        // Denominator-only weights (positives are excluded from the denominator, so they are never weighted).
+        auto sim_d = sim;
+        if (neg_log_weights.defined()) {
+            sim_d = sim.clone();
+            sim_d.view({n_views, batch_size, n_views, batch_size})
+                 .add_(neg_log_weights.view({1, batch_size, 1, batch_size}));
+        }
+        auto denom_sim = sim_d.masked_fill(excl_mask.to(torch::kBool), -1e9f);
         auto n_valid = (excl_mask < 0.5f).to(torch::kFloat32).sum(1);  // (N,)
         auto has_valid = (n_valid > 0.5f).unsqueeze(1).expand_as(sim); // (N,N)
         auto denom_sim_safe = torch::where(has_valid, denom_sim, sim);
@@ -764,6 +786,7 @@ public:
         damage_params.enabled = true;
         damage_params.lambda = config_.damage_lambda;
         damage_params.wmin = config_.damage_wmin;
+        damage_params.push = config_.damage_push;
         DamageAwareInfoNCE damage_infonce(config_.temperature, damage_params);
 
         // Setup optimizer (AdamW with weight decay - matches COMEBin)
@@ -827,8 +850,10 @@ public:
                 auto damage_weights = damage_infonce.compute_weights(batch_damage, device_);
 
                 bool last_batch = (b == n_full_batches - 1);
-                auto [loss, batch_acc] = info_nce_loss(
-                    embeddings, bs, n_views, last_batch, damage_weights);
+                if (config_.damage_push && epoch == 1 && b == 0) log_push("damage_only", damage_weights.log());
+                auto [loss, batch_acc] = config_.damage_push
+                    ? info_nce_loss(embeddings, bs, n_views, last_batch, {}, damage_weights.log())
+                    : info_nce_loss(embeddings, bs, n_views, last_batch, damage_weights);
 
                 optimizer.zero_grad();
                 loss.backward();
@@ -999,6 +1024,7 @@ public:
             p.enabled = has_damage;
             p.lambda = config_.damage_lambda;
             p.wmin = config_.damage_wmin;
+            p.push = config_.damage_push;
             return p;
         }());
 
@@ -1062,12 +1088,22 @@ public:
                     torch::Tensor dw;
                     if (has_damage)
                         dw = damage_infonce.compute_weights(batch_damage, device_);
-                    std::tie(loss, batch_acc) = supcon_loss(
-                        embeddings, bs, n_views, cog_mask, excl_mask, need_acc_this_batch, dw);
+                    if (config_.damage_push && dw.defined() && epoch == 1 && b == 0) log_push("supcon", dw.log());
+                    if (config_.damage_push && dw.defined())
+                        std::tie(loss, batch_acc) = supcon_loss(
+                            embeddings, bs, n_views, cog_mask, excl_mask, need_acc_this_batch, {}, dw.log());
+                    else
+                        std::tie(loss, batch_acc) = supcon_loss(
+                            embeddings, bs, n_views, cog_mask, excl_mask, need_acc_this_batch, dw);
                 } else {
                     // Legacy scg_boost: amplify SCG-sharing pairs in denominator
-                    torch::Tensor final_weights;
-                    if (has_damage) {
+                    torch::Tensor final_weights, neg_logw;
+                    if (has_damage && config_.damage_push) {
+                        // scg_boost stays a similarity multiplier; damage enters the denominator as log w (w >= 1)
+                        final_weights = compute_scg_weights(scg_lookup, batch_idx, device_);
+                        neg_logw = damage_infonce.compute_weights(batch_damage, device_).log();
+                        if (epoch == 1 && b == 0) log_push("scg_boost", neg_logw);
+                    } else if (has_damage) {
                         auto dw = damage_infonce.compute_weights(batch_damage, device_);
                         auto sw = compute_scg_weights(scg_lookup, batch_idx, device_);
                         final_weights = torch::max(dw, sw);
@@ -1075,7 +1111,7 @@ public:
                         final_weights = compute_scg_weights(scg_lookup, batch_idx, device_);
                     }
                     std::tie(loss, batch_acc) = info_nce_loss(
-                        embeddings, bs, n_views, need_acc_this_batch, final_weights);
+                        embeddings, bs, n_views, need_acc_this_batch, final_weights, neg_logw);
                 }
 
                 optimizer.zero_grad();
