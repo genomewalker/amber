@@ -47,6 +47,8 @@ struct Bin2Config {
     // Seeds
     int random_seed = 1006;
     int encoder_seed = 42;
+    bool legacy_encoder_init = false;   // P0a off: Torch seeded only after encoder construction (pre-fix behaviour)
+    bool legacy_encode_scaler = false;  // P0b off: inference view-0 maxima differ from training (pre-fix behaviour)
 
     // Misc flags
     bool verbose = false;

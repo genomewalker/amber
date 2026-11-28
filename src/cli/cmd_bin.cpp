@@ -53,7 +53,9 @@ int cmd_bin(int argc, char** argv) {
                       << "  --bandwidth FLOAT      Edge weighting bandwidth (default: 0.2)\n"
                       << "  --seeds FILE           SCG marker seed file (auto-generated if not provided)\n"
                       << "  --random-seed N        Random seed for Leiden clustering (default: 1006)\n"
-                      << "  --encoder-seed N       Random seed for encoder training (default: 42)\n"
+                      << "  --encoder-seed N       Random seed for encoder initialisation and training (default: 42)\n"
+                      << "  --legacy-encoder-init  Pre-fix order: seed Torch only after encoder construction\n"
+                      << "  --legacy-encode-scaler Pre-fix inference scaling (view-0 maxima, epsilon inside sqrt)\n"
                       << "  --no-l2norm            Disable L2 normalization of embeddings\n\n"
                       << "Encoder:\n"
                       << "  --hidden-dim N         Encoder hidden layer size (default: 2048)\n"
@@ -191,6 +193,12 @@ int cmd_bin(int argc, char** argv) {
         }
         else if (arg == "--encoder-seed" && i + 1 < argc) {
             config.encoder_seed = std::stoi(argv[++i]);
+        }
+        else if (arg == "--legacy-encoder-init") {
+            config.legacy_encoder_init = true;
+        }
+        else if (arg == "--legacy-encode-scaler") {
+            config.legacy_encode_scaler = true;
         }
         else if (arg == "--no-l2norm") {
             config.l2_normalize = false;

@@ -1673,7 +1673,9 @@ int run_bin2(const Bin2Config& config) {
             log.info("Dumped view 0 features to " + feature_file);
         }
 
-        // Create COMEBin encoder
+        // P0a: seed Torch before the encoder is constructed (Linear layers draw their initial weights here);
+        // --legacy-encoder-init restores the old order (seed set later in the AmberTrainer constructor only)
+        if (!config.legacy_encoder_init) torch::manual_seed(config.encoder_seed);
         bin2::AmberEncoder amber_encoder(
             D,                        // input: var(1) + cov(1) + TNF(136) = 138 (COMEBin order)
             config.embedding_dim,     // output: 128
@@ -1744,8 +1746,17 @@ int run_bin2(const Bin2Config& config) {
         }
 
         // Encode using original features (view 0) - D = 2S + 136 dims
+        // P0b: by default the encoder sees exactly the training-normalised view-0 tensor (global all-view maxima, epsilon
+        // outside sqrt); --legacy-encode-scaler restores the old view-0-only maxima with epsilon inside sqrt.
         std::vector<std::vector<float>> encode_features(N);
-        for (int i = 0; i < N; i++) {
+        if (!config.legacy_encode_scaler) {
+            auto v0 = view_tensors[0].accessor<float, 2>();
+            for (int i = 0; i < N; i++) {
+                encode_features[i].resize(D);
+                for (int d = 0; d < D; d++) encode_features[i][d] = v0[i][d];
+            }
+        }
+        for (int i = 0; config.legacy_encode_scaler && i < N; i++) {
             encode_features[i].resize(D);
             for (int s = 0; s < S; s++) {
                 // sqrt(variance) FIRST (indices 0..S-1) - MetaBAT2-style
@@ -1756,6 +1767,17 @@ int run_bin2(const Bin2Config& config) {
             // TNF features (indices 2S..2S+135)
             for (int j = 0; j < 136; j++) {
                 encode_features[i][j + 2 * S] = tnf_views[0][i][j];
+            }
+        }
+        if (std::getenv("AMBER_DUMP_ENCODE_INPUT")) {  // P0b check: same format as amber_features_view0.tsv
+            std::ofstream fout(config.output_dir + "/amber_encode_input.tsv");
+            fout << "contig";
+            for (int d = 0; d < D; d++) fout << "\tf" << d;
+            fout << "\n";
+            for (int i = 0; i < N; i++) {
+                fout << contigs[i].first;
+                for (int d = 0; d < D; d++) fout << "\t" << encode_features[i][d];
+                fout << "\n";
             }
         }
         raw_features = encode_features;
@@ -2197,6 +2219,7 @@ int run_bin2(const Bin2Config& config) {
             log.info("  Encoder " + std::to_string(run + 1) + "/" + std::to_string(R) +
                      " (seed=" + std::to_string(run_seed) + ")");
 
+            if (!config.legacy_encoder_init) torch::manual_seed(run_seed);  // P0a, per restart
             bin2::AmberEncoder run_encoder(D, config.embedding_dim, config.hidden_dim,
                                            config.n_layer, config.dropout, true);
             bin2::AmberTrainer::Config run_tcfg;
