@@ -6,6 +6,7 @@
 //   damage_posterior_mismatches(aln, c)    each such mismatch counts its per-position posterior P(damage | mismatch)
 //                                          from a DamageCurve (0 beyond the curve).
 #include <htslib/sam.h>
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -106,6 +107,47 @@ inline double damage_posterior_mismatches(const bam1_t* aln, const DamageCurve& 
         else if (rb == 'G' && qb == 'A' && d3 < static_cast<int>(c.p3.size())) s += c.p3[d3];
     });
     return s;
+}
+
+// Terminal bases of one alignment end for damage counting in a double-stranded library. A merged or single-end read
+// spans the molecule, so both ends are molecule ends. A paired mate's 3' end is an internal sequencing stop, so only
+// its 5' end counts: the left end on the forward strand (ref C -> read T), the right end on the reverse strand
+// (ref G -> read A). p is the distance from the read end with soft clips included, so a clipped end starts at
+// p = clip length; a hard-clipped end abstains (its distance to the read end is unknown from the record). The walk
+// crosses adjacent M/=/X operations and stops at the first other operation (indel, skip, clip), keeping query and
+// reference in step. q is the query index; r is the reference offset from that aligned end. At most max_i bases are
+// walked and only p < max_p is returned.
+// ceiling: an unpaired orphan (mate dropped in trimming) is indistinguishable from a merged read by flag, so its inner
+// 3' end is counted; upgrade: pass the orphan read names (or a separate orphan BAM) and treat them like paired mates.
+struct TerminalBase {
+    int p, q, r;
+};
+
+inline bool is_molecule_end(uint16_t flag, bool left) {
+    if (!(flag & BAM_FPAIRED)) return true;
+    return left != static_cast<bool>(flag & BAM_FREVERSE);
+}
+
+inline std::vector<TerminalBase> terminal_walk(const uint32_t* cig, int n_cigar, int read_len, uint16_t flag,
+                                               bool left, int max_p, int max_i) {
+    std::vector<TerminalBase> out;
+    if (!is_molecule_end(flag, left)) return out;
+    int k = left ? 0 : n_cigar - 1, step = left ? 1 : -1, s = 0;
+    auto in = [&] { return k >= 0 && k < n_cigar; };
+    auto aligned = [&] {
+        int op = bam_cigar_op(cig[k]);
+        return op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF;
+    };
+    if (!in() || bam_cigar_op(cig[k]) == BAM_CHARD_CLIP) return out;
+    if (bam_cigar_op(cig[k]) == BAM_CSOFT_CLIP) {
+        s = bam_cigar_oplen(cig[k]);
+        k += step;
+    }
+    int block = 0;
+    for (; in() && aligned(); k += step) block += bam_cigar_oplen(cig[k]);
+    block = std::min(block, max_i);
+    for (int i = 0; i < block && s + i < max_p; i++) out.push_back({s + i, left ? s + i : read_len - 1 - s - i, i});
+    return out;
 }
 
 }  // namespace amber::bin2

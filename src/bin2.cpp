@@ -585,12 +585,17 @@ bool accumulate_damage_counts(
                     double log_lik_modern = 0.0;
                     int informative_positions = 0;
 
+                    // Only molecule ends count (bin2/damage_mask.h terminal_walk): both ends of a merged or
+                    // single-end read, the 5' end of a paired mate; positions are distances from the read end.
+                    const uint16_t flag = aln->core.flag;
                     // 5' terminal: smiley tracking (eff_n positions) + likelihood (n_lik positions)
-                    for (int i = 0; i < eff_n; i++) {
-                        if (ref_pos + i >= contig_length) break;
-                        char ref_base = std::toupper(seq[ref_pos + i]);
-                        char read_base = seq_nt16_str[bam_seqi(bam_seq, sc5 + i)];
-                        double q_err = phred_to_error_prob(bam_qual[i]);
+                    for (const auto& tb : bin2::terminal_walk(cigar, n_cigar, read_len, flag, true, n_terminal,
+                                                              eff_n)) {
+                        const int i = tb.p;
+                        if (ref_pos + tb.r >= contig_length) break;
+                        char ref_base = std::toupper(seq[ref_pos + tb.r]);
+                        char read_base = seq_nt16_str[bam_seqi(bam_seq, tb.q)];
+                        double q_err = phred_to_error_prob(bam_qual[tb.q]);
 
                         // Smiley plot: track all eff_n positions
                         if (ref_base == 'C') {
@@ -617,9 +622,11 @@ bool accumulate_damage_counts(
                     }
 
                     // 3' terminal: smiley tracking (eff_n positions) + likelihood (n_lik positions)
-                    for (int i = 0; i < eff_n; i++) {
-                        int read_idx = read_len - 1 - sc3 - i;
-                        int ref_idx = ref_pos + aln_rlen - 1 - i;
+                    for (const auto& tb : bin2::terminal_walk(cigar, n_cigar, read_len, flag, false, n_terminal,
+                                                              eff_n)) {
+                        const int i = tb.p;
+                        int read_idx = tb.q;
+                        int ref_idx = ref_pos + aln_rlen - 1 - tb.r;
                         if (ref_idx >= (int)contig_length || ref_idx < 0) continue;
                         char ref_base = std::toupper(seq[ref_idx]);
                         char read_base = seq_nt16_str[bam_seqi(bam_seq, read_idx)];
