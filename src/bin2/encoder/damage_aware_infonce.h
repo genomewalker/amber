@@ -162,6 +162,7 @@ struct DamageInfoNCEParams {
     float wmin = 0.5f;          // Keep graph connected (minimum negative weight)
     float min_neff_hard = 20.0f; // Below this: treat as uninformative
     bool enabled = true;         // Easy toggle
+    bool push = false;           // true: repulsion boost [1, 1+lambda]; false: legacy attenuation [wmin, 1]
 };
 
 // Compute confidence from n_eff (smooth [0,1])
@@ -172,7 +173,7 @@ inline float conf_from_neff(float n_eff, float n0) {
 
 // Symmetric damage compatibility for negative pair weighting
 // Uses position-specific damage rates for better discrimination
-// Returns weight in [wmin, 1.0] - attenuation only
+// Returns weight in [1.0, 1+lambda] (push) or [wmin, 1.0] (legacy attenuation)
 inline float compute_damage_compatibility(
     const DamageProfile& a,
     const DamageProfile& b,
@@ -222,9 +223,12 @@ inline float compute_damage_compatibility(
     // Combine both signals (position-specific and aggregate)
     const float f_combined = 0.5f * (f_raw + f_panc);
 
-    // Attenuation: 1 when compatible or low confidence, <1 when incompatible + confident
-    float f = 1.0f - p.lambda * cpair * (1.0f - f_combined);
-    return std::clamp(f, p.wmin, 1.0f);
+    // Repulsion boost: 1 when compatible or low confidence, up to 1+lambda when incompatible + confident.
+    // Weights scale negative-pair similarity before the softmax (like scg_boost), so >1 pushes the pair apart harder
+    // and survives max(damage, scg) in the scg_boost path.
+    if (!p.push) return std::clamp(1.0f - p.lambda * cpair * (1.0f - f_combined), p.wmin, 1.0f);
+    float f = 1.0f + p.lambda * cpair * (1.0f - f_combined);
+    return std::clamp(f, 1.0f, 1.0f + p.lambda);
 }
 
 }  // namespace amber::bin2

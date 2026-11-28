@@ -6,10 +6,20 @@
 #include <iostream>
 #include <string>
 #include <cstring>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <set>
 
 namespace amber {
 
 extern int run_bin2(const Bin2Config& config);
+
+static std::string default_sample_label(const std::string& path) {
+    std::string stem = std::filesystem::path(path).filename().string();
+    if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bam") == 0) stem.resize(stem.size() - 4);
+    return stem;
+}
 
 int cmd_bin(int argc, char** argv) {
     Bin2Config config;
@@ -26,6 +36,11 @@ int cmd_bin(int argc, char** argv) {
                       << "  --contigs FILE         Input contigs FASTA\n"
                       << "  --bam FILE             BAM file (reads mapped to contigs)\n"
                       << "  --output DIR           Output directory\n\n"
+                      << "Co-assembly (multi-sample):\n"
+                      << "  --bam FILE             Repeat once per sample (all mapped to the same contigs)\n"
+                      << "  --bams FILE            List of BAMs, one per line: path[<TAB>label]\n"
+                      << "                         Two or more BAMs enable per-sample coverage and\n"
+                      << "                         per-sample damage/length features\n\n"
                       << "Training:\n"
                       << "  --epochs N             Training epochs (default: 100)\n"
                       << "  --batch-size N         Batch size (default: 1024)\n"
@@ -38,7 +53,13 @@ int cmd_bin(int argc, char** argv) {
                       << "  --bandwidth FLOAT      Edge weighting bandwidth (default: 0.2)\n"
                       << "  --seeds FILE           SCG marker seed file (auto-generated if not provided)\n"
                       << "  --random-seed N        Random seed for Leiden clustering (default: 1006)\n"
-                      << "  --encoder-seed N       Random seed for encoder training (default: 42)\n"
+                      << "  --encoder-seed N       Random seed for encoder initialisation and training (default: 42)\n"
+                      << "  --legacy-encoder-init  Pre-fix order: seed Torch only after encoder construction\n"
+                      << "  --legacy-encode-scaler Pre-fix inference scaling (view-0 maxima, epsilon inside sqrt)\n"
+                      << "  --edge-mismatch-penalty Down-weight clustering edges whose endpoints differ in terminal damage\n"
+                      << "                         or TNF (fixed rule, z > 3 per term -> weight x exp(-3); experimental)\n"
+                      << "  --logcov-weight W      Append W x per-sample robust log-coverage z / sqrt(S) to the clustering\n"
+                      << "                         embedding (>= 2 BAMs; default 0 = off; experimental)\n"
                       << "  --no-l2norm            Disable L2 normalization of embeddings\n\n"
                       << "Encoder:\n"
                       << "  --hidden-dim N         Encoder hidden layer size (default: 2048)\n"
@@ -61,6 +82,11 @@ int cmd_bin(int argc, char** argv) {
                       << "  --no-damage-infonce    Disable damage-weighted InfoNCE loss (on by default)\n"
                       << "  --damage-lambda FLOAT  Attenuation strength (default: 0.5)\n"
                       << "  --damage-wmin FLOAT    Minimum negative weight (default: 0.5)\n"
+                      << "  --damage-push          Damage-mismatched negatives repelled harder (weight 1..1+lambda)\n"
+                      << "  --min-read-identity F  Coverage: skip reads with damage-masked identity < F (default: 0 = off)\n"
+                      << "  --coverage-weight M    Coverage per placement: all (default), zp (ZP tag weight), primary\n"
+                      << "  --damage-curve F[,F]   With --min-read-identity: subtract per-position damage posteriors\n"
+                      << "                         (damage_curve.py) instead of the 5-nt mask; one file per --bam, same order\n"
                       << "\n"
                       << "Leiden Restarts:\n"
                       << "  --leiden-restarts N    Seed sweep: run N Leiden restarts, take best SCG score\n"
@@ -98,7 +124,25 @@ int cmd_bin(int argc, char** argv) {
             config.contigs_path = argv[++i];
         }
         else if (arg == "--bam" && i + 1 < argc) {
-            config.bam_path = argv[++i];
+            config.bam_paths.push_back(argv[++i]);
+            config.sample_labels.push_back(default_sample_label(config.bam_paths.back()));
+        }
+        else if (arg == "--bams" && i + 1 < argc) {
+            std::ifstream list(argv[++i]);
+            if (!list) {
+                std::cerr << "Error: cannot read --bams file " << argv[i] << "\n";
+                return 1;
+            }
+            std::string line;
+            while (std::getline(list, line)) {
+                while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                auto tab = line.find('\t');
+                std::string path = line.substr(0, tab);
+                config.bam_paths.push_back(path);
+                config.sample_labels.push_back(tab == std::string::npos ? default_sample_label(path)
+                                                                        : line.substr(tab + 1));
+            }
         }
         else if (arg == "--output" && i + 1 < argc) {
             config.output_dir = argv[++i];
@@ -154,6 +198,18 @@ int cmd_bin(int argc, char** argv) {
         else if (arg == "--encoder-seed" && i + 1 < argc) {
             config.encoder_seed = std::stoi(argv[++i]);
         }
+        else if (arg == "--legacy-encoder-init") {
+            config.legacy_encoder_init = true;
+        }
+        else if (arg == "--legacy-encode-scaler") {
+            config.legacy_encode_scaler = true;
+        }
+        else if (arg == "--edge-mismatch-penalty") {
+            config.edge_mismatch_penalty = true;
+        }
+        else if (arg == "--logcov-weight" && i + 1 < argc) {
+            config.logcov_weight = std::stof(argv[++i]);
+        }
         else if (arg == "--no-l2norm") {
             config.l2_normalize = false;
         }
@@ -183,6 +239,22 @@ int cmd_bin(int argc, char** argv) {
         }
         else if (arg == "--damage-wmin" && i + 1 < argc) {
             config.damage_wmin = std::stof(argv[++i]);
+        }
+        else if (arg == "--damage-push") {
+            config.damage_push = true;
+        }
+        else if (arg == "--coverage-weight" && i + 1 < argc) {
+            std::string m = argv[++i];
+            if (m == "all") config.coverage_mode = 0;
+            else if (m == "zp") config.coverage_mode = 1;
+            else if (m == "primary") config.coverage_mode = 2;
+            else { std::cerr << "--coverage-weight must be all, zp or primary\n"; return 1; }
+        }
+        else if (arg == "--min-read-identity" && i + 1 < argc) {
+            config.min_read_identity = std::stod(argv[++i]);
+        }
+        else if (arg == "--damage-curve" && i + 1 < argc) {
+            config.damage_curve = argv[++i];
         }
         else if (arg == "--leiden-restarts" && i + 1 < argc) {
             config.n_leiden_restarts = std::stoi(argv[++i]);
@@ -259,9 +331,24 @@ int cmd_bin(int argc, char** argv) {
         std::cerr << "Error: --contigs is required\n";
         return 1;
     }
-    if (config.embeddings_file.empty() && config.bam_path.empty()) {
+    if (config.embeddings_file.empty() && config.bam_paths.empty()) {
         std::cerr << "Error: --bam is required (or use --embeddings to skip training)\n";
         return 1;
+    }
+    if (!config.bam_paths.empty()) config.bam_path = config.bam_paths[0];
+    if (config.bam_paths.size() > 1) {
+        std::set<std::string> seen;
+        for (size_t s = 0; s < config.bam_paths.size(); s++) {
+            if (!std::filesystem::exists(config.bam_paths[s])) {
+                std::cerr << "Error: BAM not found: " << config.bam_paths[s] << "\n";
+                return 1;
+            }
+            if (!seen.insert(config.sample_labels[s]).second) {
+                std::cerr << "Error: duplicate sample label '" << config.sample_labels[s]
+                          << "' (give unique labels in the --bams file: path<TAB>label)\n";
+                return 1;
+            }
+        }
     }
     if (config.output_dir.empty()) {
         std::cerr << "Error: --output is required\n";

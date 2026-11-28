@@ -28,6 +28,8 @@
 #include "bin2/clustering/consensus_knn.h"
 #include "bin2/clustering/hnsw_knn_index.h"
 #include "bin2/clustering/edge_weighter.h"
+#include "bin2/clustering/edge_mismatch.h"
+#include "bin2/damage_mask.h"
 #include "bin2/clustering/leiden_backend.h"
 #include "bin2/clustering/marker_index.h"
 #include "bin2/clustering/quality_leiden_backend.h"
@@ -37,6 +39,7 @@
 
 #include <iostream>
 #include <fstream>
+#include <cstdlib>
 #include <sstream>
 #include <iomanip>
 #include <vector>
@@ -142,6 +145,7 @@ struct CoverageWithVariance {
     double mean = 0.0;
     double variance = 0.0;  // Population variance (sqrt used for COMEBin features)
     std::vector<uint32_t> per_position_depth;  // Per-position depth for substring views
+    std::vector<float> per_position_wdepth;    // ZP-weighted per-position depth (--coverage-weight zp only)
 };
 
 // COMEBin-style coverage extraction (like bedtools genomecov -bga)
@@ -150,7 +154,12 @@ struct CoverageWithVariance {
 std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_style(
     const std::string& bam_path,
     const std::vector<std::pair<std::string, std::string>>& contigs,
-    int threads) {
+    int threads, double min_identity = 0.0, int cov_mode = 0, const amber::bin2::DamageCurve* curve = nullptr) {
+    // cov_mode 0: every placement counts 1 (legacy); 1: weight by ZP tag (placement posterior; missing ZP -> 1 for
+    // primary, 0 for secondary, counted and logged); 2: primary placements only.
+    // min_identity > 0: skip placements with 1 - (NM - damage)/aligned query length < min_identity, where damage is the
+    // 5-nt fixed-window count, or with `curve` the sum of per-position damage posteriors (bin2/damage_mask.h).
+    long n_missing_zp = 0, n_bad_zp = 0, n_id_seen = 0, n_id_drop = 0;
 
     std::unordered_map<std::string, CoverageWithVariance> coverage;
     coverage.reserve(contigs.size());
@@ -177,6 +186,9 @@ std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_styl
 
                 // Allocate full depth array (like bedtools genomecov)
                 std::vector<uint32_t> depth(contig_length, 0);
+                std::vector<float> wdepth;
+                if (cov_mode == 1) wdepth.assign(contig_length, 0.0f);
+                long miss = 0, bad = 0, id_seen = 0, id_drop = 0;
 
                 hts_itr_t* iter = sam_itr_queryi(idx, tid, 0, contig_length);
                 if (!iter) continue;
@@ -187,10 +199,39 @@ std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_styl
                     // NO identity filter, NO MAPQ filter - matches bedtools genomecov -bga
                     if (aln->core.flag & (BAM_FUNMAP | BAM_FSUPPLEMENTARY))
                         continue;
+                    const bool secondary = aln->core.flag & BAM_FSECONDARY;
+                    if (cov_mode == 2 && secondary) continue;
+                    float w = 1.0f;
+                    if (cov_mode == 1) {
+                        const uint8_t* zp = bam_aux_get(aln, "ZP");
+                        if (zp) {
+                            // A present ZP must be a numeric placement posterior in [0,1]; anything else aborts the run
+                            const char t = static_cast<char>(*zp);
+                            const bool numeric = t == 'f' || t == 'd' || t == 'c' || t == 'C' || t == 's' || t == 'S' || t == 'i' || t == 'I';
+                            w = numeric ? static_cast<float>(bam_aux2f(zp)) : -1.0f;
+                            if (!(w >= 0.0f && w <= 1.0f)) ++bad;
+                        }
+                        else { w = secondary ? 0.0f : 1.0f; ++miss; }
+                    }
 
                     // Parse CIGAR, accumulate coverage
                     uint32_t* cigar = bam_get_cigar(aln);
                     uint32_t n_cigar = aln->core.n_cigar;
+                    // Damage-aware identity: NM minus terminal C>T/G>A, fixed 5-nt window or per-position posteriors
+                    // ceiling: one global curve per BAM (not per contig or per library); upgrade: per-sample curves
+                    if (min_identity > 0.0) {
+                        uint8_t* nm = bam_aux_get(aln, "NM");
+                        double qal = 0.0;
+                        for (uint32_t i = 0; i < n_cigar; ++i) {
+                            int op = bam_cigar_op(cigar[i]);
+                            if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF || op == BAM_CINS)
+                                qal += bam_cigar_oplen(cigar[i]);
+                        }
+                        ++id_seen;
+                        const double dmg = curve ? amber::bin2::damage_posterior_mismatches(aln, *curve)
+                                                 : amber::bin2::damage_mismatches(aln, 5);
+                        if (!nm || qal == 0.0 || 1.0 - (bam_aux2i(nm) - dmg) / qal < min_identity) { ++id_drop; continue; }
+                    }
                     uint32_t ref_pos = aln->core.pos;
 
                     for (uint32_t i = 0; i < n_cigar; ++i) {
@@ -202,6 +243,8 @@ std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_styl
                             for (uint32_t pos = ref_pos; pos < cov_end; ++pos) {
                                 depth[pos]++;
                             }
+                            if (cov_mode == 1)
+                                for (uint32_t pos = ref_pos; pos < cov_end; ++pos) wdepth[pos] += w;
                             ref_pos += len;
                         } else if (op == BAM_CDEL || op == BAM_CREF_SKIP) {
                             ref_pos += len;
@@ -212,16 +255,34 @@ std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_styl
 
                 // Compute mean and variance (population variance, N divisor)
                 double sum = 0.0, sum_sq = 0.0;
-                for (uint32_t d : depth) {
-                    sum += d;
-                    sum_sq += static_cast<double>(d) * d;
+                if (cov_mode == 1) {
+                    // ZP-weighted depth; substring views use the same fractional depth (per_position_wdepth)
+                    for (uint32_t pos = 0; pos < contig_length; ++pos) {
+                        double d = wdepth[pos];
+                        sum += d;
+                        sum_sq += d * d;
+                    }
+                    #pragma omp atomic
+                    n_missing_zp += miss;
+                    #pragma omp atomic
+                    n_bad_zp += bad;
+                } else {
+                    for (uint32_t d : depth) {
+                        sum += d;
+                        sum_sq += static_cast<double>(d) * d;
+                    }
                 }
+                #pragma omp atomic
+                n_id_seen += id_seen;
+                #pragma omp atomic
+                n_id_drop += id_drop;
                 double mean = sum / contig_length;
                 double variance = (sum_sq / contig_length) - (mean * mean);
 
                 results[ci].mean = mean;
                 results[ci].variance = variance;
                 results[ci].per_position_depth = std::move(depth);
+                results[ci].per_position_wdepth = std::move(wdepth);
             }
         }
 
@@ -237,8 +298,36 @@ std::unordered_map<std::string, CoverageWithVariance> load_coverage_comebin_styl
             coverage[contigs[ci].first] = std::move(results[ci]);
         }
     }
+    if (cov_mode == 1) {
+        std::cerr << "[coverage] ZP-weighted coverage: " << n_missing_zp << " placements without ZP in " << bam_path << "\n";
+        if (n_bad_zp > 0) {
+            std::cerr << "[coverage] ERROR: " << n_bad_zp << " placements with ZP not a finite number in [0,1] in " << bam_path << "\n";
+            std::exit(3);
+        }
+    }
+    if (min_identity > 0.0)
+        std::cerr << "[coverage] identity filter (" << (curve ? "damage posteriors" : "5-nt damage mask") << ", >= "
+                  << min_identity << "): dropped " << n_id_drop << " of " << n_id_seen << " placements in " << bam_path << "\n";
 
     return coverage;
+}
+
+// --damage-curve value: comma list of curve paths, one per --bam, same order
+std::vector<std::string> split_curve_list(const std::string& v) {
+    std::vector<std::string> out;
+    for (size_t a = 0, b; a <= v.size(); a = b + 1) {
+        b = v.find(',', a);
+        if (b == std::string::npos) b = v.size();
+        out.push_back(v.substr(a, b - a));
+    }
+    return out;
+}
+
+// Coverage of sample s: BAM s with curve s (no curves: 5-nt mask when min_identity > 0)
+std::unordered_map<std::string, CoverageWithVariance> load_sample_coverage(
+    const std::vector<std::string>& bams, const std::vector<amber::bin2::DamageCurve>& curves, int s,
+    const std::vector<std::pair<std::string, std::string>>& contigs, int threads, double min_identity, int cov_mode) {
+    return load_coverage_comebin_style(bams[s], contigs, threads, min_identity, cov_mode, curves.empty() ? nullptr : &curves[s]);
 }
 
 // aDNA feature accumulator for per-contig statistics
@@ -270,6 +359,25 @@ struct ADNAAccumulator {
     int n_reads = 0;
     int n_damaged = 0;
     int n_undamaged = 0;
+
+    // p_ancient-weighted aligned bases (co-assembly per-sample features only)
+    double p_anc_bp = 0.0;
+    double p_mod_bp = 0.0;
+
+    void merge(const ADNAAccumulator& o) {
+        frag_sum += o.frag_sum;
+        frag_sum_sq += o.frag_sum_sq;
+        frag_lengths.insert(frag_lengths.end(), o.frag_lengths.begin(), o.frag_lengths.end());
+        cov_damaged += o.cov_damaged;
+        cov_undamaged += o.cov_undamaged;
+        mm_5p_tc += o.mm_5p_tc; mm_5p_ag += o.mm_5p_ag; mm_5p_other += o.mm_5p_other; mm_5p_total += o.mm_5p_total;
+        mm_3p_ct += o.mm_3p_ct; mm_3p_tc += o.mm_3p_tc; mm_3p_other += o.mm_3p_other; mm_3p_total += o.mm_3p_total;
+        n_reads += o.n_reads;
+        n_damaged += o.n_damaged;
+        n_undamaged += o.n_undamaged;
+        p_anc_bp += o.p_anc_bp;
+        p_mod_bp += o.p_mod_bp;
+    }
 
     void add_read(int read_len, float p_damaged) {
         n_reads++;
@@ -375,14 +483,35 @@ std::pair<float, float> fit_damage_decay(const float* rates, int n_positions, fl
     return {lambda, amplitude};
 }
 
-// Extract comprehensive aDNA damage profiles from BAM
-// AMBER-specific: includes fragment length, damage-stratified coverage, mismatch spectrum
-std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
+// Raw per-contig damage counts from one BAM (or several, merged); finalized into a DamageProfile.
+struct ContigDamageCounts {
+    bin2::DamageAccumulator acc;
+    ADNAAccumulator adna;
+    // Per-position counts (smiley plot): [position][0=C_total, 1=C_to_T, 2=G_total, 3=G_to_A]
+    // MAX_SMILEY_POS slots per contig; only first n_terminal are populated
+    std::array<int, bin2::DamageProfile::MAX_SMILEY_POS * 4> pos{};
+
+    void merge(const ContigDamageCounts& o) {
+        acc.sw += o.acc.sw;
+        acc.sw2 += o.acc.sw2;
+        acc.s_anc += o.acc.s_anc;
+        acc.s_mod += o.acc.s_mod;
+        acc.s_unc += o.acc.s_unc;
+        adna.merge(o.adna);
+        for (size_t k = 0; k < pos.size(); k++) pos[k] += o.pos[k];
+    }
+};
+
+// Accumulate per-read damage statistics of one BAM into counts[contig index].
+// Each contig is owned by exactly one OpenMP iteration, so counts need no atomics.
+// Returns false if the BAM, its header or its index could not be opened.
+bool accumulate_damage_counts(
     const std::string& bam_path,
     const std::vector<std::pair<std::string, std::string>>& contigs,
     int threads,
-    int n_terminal = 15,
-    int min_insert_size = 0) {
+    int n_terminal,
+    int min_insert_size,
+    std::vector<ContigDamageCounts>& counts) {
 
     // Damage model parameters (calibrated for ancient DNA)
     const DamageModelParams params = {
@@ -391,29 +520,7 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
         .lambda = 0.5,
         .baseline = 0.01
     };
-
-    std::vector<bin2::DamageAccumulator> accumulators(contigs.size());
-    std::vector<ADNAAccumulator> adna_accumulators(contigs.size());
-    std::vector<float> contig_lengths(contigs.size());
-
-    // Per-position damage rates (for smiley plot)
-    // [position 0..n_terminal-1][0=C_total, 1=C_to_T, 2=G_total, 3=G_to_A]
-    // MAX_SMILEY_POS slots per contig; only first n_terminal are populated
-    constexpr int N_STAT_SLOTS = bin2::DamageProfile::MAX_SMILEY_POS * 4;
-    std::vector<std::array<std::atomic<int>, N_STAT_SLOTS>> position_stats(contigs.size());
-    for (auto& ps : position_stats) {
-        for (auto& a : ps) a.store(0);
-    }
-
-    for (size_t i = 0; i < contigs.size(); i++) {
-        contig_lengths[i] = (float)contigs[i].second.length();
-    }
-
-    // Build contig name -> index map
-    std::unordered_map<std::string, size_t> name_to_idx;
-    for (size_t i = 0; i < contigs.size(); i++) {
-        name_to_idx[contigs[i].first] = i;
-    }
+    std::atomic<bool> opened{true};
 
     #pragma omp parallel num_threads(threads)
     {
@@ -421,6 +528,7 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
         bam_hdr_t* header = bam ? sam_hdr_read(bam) : nullptr;
         hts_idx_t* idx = bam ? sam_index_load(bam, bam_path.c_str()) : nullptr;
         bam1_t* aln = bam_init1();
+        if (!(bam && header && idx)) opened = false;
 
         if (bam && header && idx) {
             #pragma omp for schedule(static)
@@ -434,9 +542,9 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
                 hts_itr_t* iter = sam_itr_queryi(idx, tid, 0, contig_length);
                 if (!iter) continue;
 
-                bin2::DamageAccumulator& acc = accumulators[ci];
-                ADNAAccumulator& adna = adna_accumulators[ci];
-                auto& pos_stats = position_stats[ci];
+                bin2::DamageAccumulator& acc = counts[ci].acc;
+                ADNAAccumulator& adna = counts[ci].adna;
+                auto& pos_stats = counts[ci].pos;
 
                 while (sam_itr_next(bam, iter, aln) >= 0) {
                     if (aln->core.flag & (BAM_FUNMAP | BAM_FSUPPLEMENTARY | BAM_FSECONDARY))
@@ -477,17 +585,22 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
                     double log_lik_modern = 0.0;
                     int informative_positions = 0;
 
+                    // Only molecule ends count (bin2/damage_mask.h terminal_walk): both ends of a merged or
+                    // single-end read, the 5' end of a paired mate; positions are distances from the read end.
+                    const uint16_t flag = aln->core.flag;
                     // 5' terminal: smiley tracking (eff_n positions) + likelihood (n_lik positions)
-                    for (int i = 0; i < eff_n; i++) {
-                        if (ref_pos + i >= contig_length) break;
-                        char ref_base = std::toupper(seq[ref_pos + i]);
-                        char read_base = seq_nt16_str[bam_seqi(bam_seq, sc5 + i)];
-                        double q_err = phred_to_error_prob(bam_qual[i]);
+                    for (const auto& tb : bin2::terminal_walk(cigar, n_cigar, read_len, flag, true, n_terminal,
+                                                              eff_n)) {
+                        const int i = tb.p;
+                        if (ref_pos + tb.r >= contig_length) break;
+                        char ref_base = std::toupper(seq[ref_pos + tb.r]);
+                        char read_base = seq_nt16_str[bam_seqi(bam_seq, tb.q)];
+                        double q_err = phred_to_error_prob(bam_qual[tb.q]);
 
                         // Smiley plot: track all eff_n positions
                         if (ref_base == 'C') {
-                            pos_stats[i * 4 + 0].fetch_add(1);
-                            if (read_base == 'T') pos_stats[i * 4 + 1].fetch_add(1);
+                            ++pos_stats[i * 4 + 0];
+                            if (read_base == 'T') ++pos_stats[i * 4 + 1];
                         }
                         if (i == 0 && ref_base != 'N' && read_base != 'N') {
                             adna.add_5p_mismatch(ref_base, read_base);
@@ -509,9 +622,11 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
                     }
 
                     // 3' terminal: smiley tracking (eff_n positions) + likelihood (n_lik positions)
-                    for (int i = 0; i < eff_n; i++) {
-                        int read_idx = read_len - 1 - sc3 - i;
-                        int ref_idx = ref_pos + aln_rlen - 1 - i;
+                    for (const auto& tb : bin2::terminal_walk(cigar, n_cigar, read_len, flag, false, n_terminal,
+                                                              eff_n)) {
+                        const int i = tb.p;
+                        int read_idx = tb.q;
+                        int ref_idx = ref_pos + aln_rlen - 1 - tb.r;
                         if (ref_idx >= (int)contig_length || ref_idx < 0) continue;
                         char ref_base = std::toupper(seq[ref_idx]);
                         char read_base = seq_nt16_str[bam_seqi(bam_seq, read_idx)];
@@ -519,8 +634,8 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
 
                         // Smiley plot: track all eff_n positions
                         if (ref_base == 'G') {
-                            pos_stats[i * 4 + 2].fetch_add(1);
-                            if (read_base == 'A') pos_stats[i * 4 + 3].fetch_add(1);
+                            ++pos_stats[i * 4 + 2];
+                            if (read_base == 'A') ++pos_stats[i * 4 + 3];
                         }
                         if (i == 0 && ref_base != 'N' && read_base != 'N') {
                             adna.add_3p_mismatch(ref_base, read_base);
@@ -562,6 +677,8 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
                         aln->core.isize > 0 && aln->core.isize < 10000)
                         frag_len = aln->core.isize;
                     adna.add_read(frag_len, p_damaged);
+                    adna.p_anc_bp += p_damaged * aln_rlen;
+                    adna.p_mod_bp += (1.0 - p_damaged) * aln_rlen;
                 }
                 hts_itr_destroy(iter);
             }
@@ -572,26 +689,26 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
         if (header) bam_hdr_destroy(header);
         if (bam) hts_close(bam);
     }
+    return opened;
+}
 
-    // Finalize profiles with all aDNA features
-    std::unordered_map<std::string, bin2::DamageProfile> profiles;
-    profiles.reserve(contigs.size());
-
-    for (size_t ci = 0; ci < contigs.size(); ci++) {
-        auto profile = accumulators[ci].finalize(contig_lengths[ci]);
+// Turn raw counts into a DamageProfile (rates, decay fit, aDNA features).
+// Mutates counts (sorts the fragment-length list for the median).
+bin2::DamageProfile finalize_damage_counts(ContigDamageCounts& c, float contig_len, int n_terminal) {
+        auto profile = c.acc.finalize(contig_len);
 
         // Compute per-position damage rates (smiley plot data)
-        const auto& ps = position_stats[ci];
+        const auto& ps = c.pos;
         // Initialize unfilled positions to 0.5 (uninformative prior)
         for (int i = 0; i < bin2::DamageProfile::MAX_SMILEY_POS; i++) {
             profile.ct_rate_5p[i] = 0.5f;
             profile.ga_rate_3p[i] = 0.5f;
         }
         for (int i = 0; i < n_terminal; i++) {
-            int c_total = ps[i * 4 + 0].load();
-            int ct_count = ps[i * 4 + 1].load();
-            int g_total = ps[i * 4 + 2].load();
-            int ga_count = ps[i * 4 + 3].load();
+            int c_total = ps[i * 4 + 0];
+            int ct_count = ps[i * 4 + 1];
+            int g_total = ps[i * 4 + 2];
+            int ga_count = ps[i * 4 + 3];
 
             profile.ct_rate_5p[i] = (ct_count + 0.5f) / (c_total + 1.0f);
             profile.ga_rate_3p[i] = (ga_count + 0.5f) / (g_total + 1.0f);
@@ -611,17 +728,219 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
         profile.amplitude_3p = amp_3p;
 
         // Add aDNA-specific features
-        adna_accumulators[ci].finalize(profile, contig_lengths[ci]);
+        c.adna.finalize(profile, contig_len);
+        return profile;
+}
 
-        profiles[contigs[ci].first] = profile;
+// Extract comprehensive aDNA damage profiles from BAM
+// AMBER-specific: includes fragment length, damage-stratified coverage, mismatch spectrum
+std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
+    const std::string& bam_path,
+    const std::vector<std::pair<std::string, std::string>>& contigs,
+    int threads,
+    int n_terminal = 15,
+    int min_insert_size = 0) {
+
+    std::vector<ContigDamageCounts> counts(contigs.size());
+    accumulate_damage_counts(bam_path, contigs, threads, n_terminal, min_insert_size, counts);
+
+    std::unordered_map<std::string, bin2::DamageProfile> profiles;
+    profiles.reserve(contigs.size());
+    for (size_t ci = 0; ci < contigs.size(); ci++) {
+        profiles[contigs[ci].first] =
+            finalize_damage_counts(counts[ci], (float)contigs[ci].second.length(), n_terminal);
     }
-
     return profiles;
 }
 
+// ---------------------------------------------------------------------------
+// Co-assembly (multi-BAM) support
+// ---------------------------------------------------------------------------
+
+// Fail loudly if a BAM cannot be opened/indexed or does not contain every contig
+// with the right length (all samples must be mapped to the same contig set).
+static double secs_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Diagnostic (amber_dump_20261125): write contig -> label per stage when AMBER_DUMP_DIR is set.
+static void dump_labels(const std::string& stage,
+                        const std::vector<std::pair<std::string, std::string>>& contigs,
+                        const std::vector<int>& lab) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::ofstream o(std::string(d) + "/" + stage + ".tsv");
+    for (size_t i = 0; i < lab.size(); i++) o << contigs[i].first << '\t' << lab[i] << '\n';
+}
+
+// Diagnostic: when AMBER_DUMP_DIR is set, write one encoder run's clustering embedding (emb_run<r>.f32: u32 n, u32 dim,
+// float32[n*dim], contig order as the dumps) and the exact edges given to its Leiden (edges_run<r>.bin: u32 m, then m
+// records of i32 u, i32 v, f32 w). One file pair per run, so concurrent runs never share a stream.
+static void dump_run_graph(int run, const std::vector<std::vector<float>>& emb,
+                           const std::vector<bin2::WeightedEdge>& edges) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::string tag = std::to_string(run + 1);
+    std::ofstream e(std::string(d) + "/emb_run" + tag + ".f32", std::ios::binary);
+    uint32_t n = static_cast<uint32_t>(emb.size()), dim = n ? static_cast<uint32_t>(emb[0].size()) : 0;
+    e.write(reinterpret_cast<const char*>(&n), 4);
+    e.write(reinterpret_cast<const char*>(&dim), 4);
+    for (const auto& r : emb) e.write(reinterpret_cast<const char*>(r.data()), 4 * r.size());
+    std::ofstream g(std::string(d) + "/edges_run" + tag + ".bin", std::ios::binary);
+    uint32_t m = static_cast<uint32_t>(edges.size());
+    g.write(reinterpret_cast<const char*>(&m), 4);
+    for (const auto& x : edges) {
+        g.write(reinterpret_cast<const char*>(&x.u), 4);
+        g.write(reinterpret_cast<const char*>(&x.v), 4);
+        g.write(reinterpret_cast<const char*>(&x.w), 4);
+    }
+}
+
+// Diagnostic for --edge-mismatch-penalty, written only when AMBER_DUMP_DIR is set: the per-contig inputs of the rule
+// (mismatch_inputs.bin: u32 n, u32 has_terminal, [n x {u64 k, u64 n}] if has_terminal, u32 has_tnf, [n x 136 f32] if
+// has_tnf) and, per encoder run, one flag byte per dumped edge in edges_run<r>.bin order (mismatch_flags_run<r>.bin:
+// u32 m, m x u8, bits edge_mismatch::Flag).
+static void dump_mismatch_inputs(size_t n, const std::vector<bin2::edge_mismatch::Terminal>& term,
+                                 const std::vector<std::array<float, 136>>& tnf) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::ofstream o(std::string(d) + "/mismatch_inputs.bin", std::ios::binary);
+    uint32_t nn = static_cast<uint32_t>(n), ht = term.size() == n, hf = tnf.size() == n;
+    o.write(reinterpret_cast<const char*>(&nn), 4);
+    o.write(reinterpret_cast<const char*>(&ht), 4);
+    if (ht)
+        for (const auto& t : term) {
+            o.write(reinterpret_cast<const char*>(&t.k), 8);
+            o.write(reinterpret_cast<const char*>(&t.n), 8);
+        }
+    o.write(reinterpret_cast<const char*>(&hf), 4);
+    if (hf)
+        for (const auto& t : tnf) o.write(reinterpret_cast<const char*>(t.data()), 4 * 136);
+}
+
+static void dump_run_flags(int run, const std::vector<uint8_t>& flags) {
+    const char* d = std::getenv("AMBER_DUMP_DIR");
+    if (!d) return;
+    std::ofstream o(std::string(d) + "/mismatch_flags_run" + std::to_string(run + 1) + ".bin", std::ios::binary);
+    uint32_t m = static_cast<uint32_t>(flags.size());
+    o.write(reinterpret_cast<const char*>(&m), 4);
+    o.write(reinterpret_cast<const char*>(flags.data()), m);
+}
+
+static std::string mismatch_summary(const bin2::edge_mismatch::Stats& s) {
+    return "[edge-mismatch] edges " + std::to_string(s.edges) + ", damage " + std::to_string(s.damage) +
+           (s.damage_used ? "" : " (term off)") + ", tnf " + std::to_string(s.tnf) + (s.tnf_used ? "" : " (term off)") +
+           ", both " + std::to_string(s.both) + ", damage abstain " + std::to_string(s.damage_abstain) +
+           ", tnf median " + std::to_string(s.tnf_median) + " MAD " + std::to_string(s.tnf_mad);
+}
+
+std::string check_bam_matches_contigs(
+    const std::string& bam_path,
+    const std::vector<std::pair<std::string, std::string>>& contigs) {
+    htsFile* bam = hts_open(bam_path.c_str(), "r");
+    if (!bam) return "cannot open " + bam_path;
+    bam_hdr_t* header = sam_hdr_read(bam);
+    hts_idx_t* idx = header ? sam_index_load(bam, bam_path.c_str()) : nullptr;
+    std::string err;
+    if (!header) err = "cannot read header of " + bam_path;
+    else if (!idx) err = "no index for " + bam_path + " (run samtools index)";
+    else {
+        for (const auto& [name, seq] : contigs) {
+            int tid = bam_name2id(header, name.c_str());
+            if (tid < 0) { err = bam_path + " lacks contig " + name; break; }
+            if (sam_hdr_tid2len(header, tid) != (hts_pos_t)seq.size()) {
+                err = bam_path + ": length mismatch for contig " + name; break;
+            }
+        }
+    }
+    if (idx) hts_idx_destroy(idx);
+    if (header) bam_hdr_destroy(header);
+    hts_close(bam);
+    return err;
+}
+
+// Per-sample, per-contig damage/length summary kept from the raw counts.
+struct SampleDamageStats {
+    int n_reads = 0;
+    int opp_5p[2] = {0, 0}, ct_5p[2] = {0, 0};   // C opportunities / C→T at 5' positions 1-2
+    int opp_3p[2] = {0, 0}, ga_3p[2] = {0, 0};   // G opportunities / G→A at 3' positions 1-2
+    double frag_sum = 0.0;
+    double p_anc_bp = 0.0, p_mod_bp = 0.0;
+};
+
+// Pseudo-counts for shrinking sparse per-sample estimates toward the contig's pooled value.
+// A sample with no reads on a contig then carries the pooled value, not a 0.5 / default artefact.
+constexpr double kSampleRatePseudoOpp = 10.0;   // C/G opportunities
+constexpr double kSampleFragPseudoReads = 5.0;  // reads
+constexpr int kSampleFeatDim = 7;
+
+// One BAM pass per sample: per-sample stats + pooled profile (sum of all samples' counts,
+// i.e. the profile a merged BAM would give, up to floating-point summation order).
+std::vector<bin2::DamageProfile> extract_damage_profiles_multi(
+    const std::vector<std::string>& bam_paths,
+    const std::vector<std::pair<std::string, std::string>>& contigs,
+    int threads,
+    int n_terminal,
+    std::vector<std::vector<SampleDamageStats>>& sample_stats) {  // [contig][sample]
+
+    const size_t N = contigs.size(), S = bam_paths.size();
+    std::vector<ContigDamageCounts> pooled(N);
+    sample_stats.assign(N, std::vector<SampleDamageStats>(S));
+    for (size_t s = 0; s < S; s++) {
+        std::vector<ContigDamageCounts> counts(N);
+        accumulate_damage_counts(bam_paths[s], contigs, threads, n_terminal, 0, counts);
+        for (size_t ci = 0; ci < N; ci++) {
+            const auto& c = counts[ci];
+            auto& st = sample_stats[ci][s];
+            st.n_reads = c.adna.n_reads;
+            for (int p = 0; p < 2 && p < n_terminal; p++) {
+                st.opp_5p[p] = c.pos[p * 4 + 0];
+                st.ct_5p[p]  = c.pos[p * 4 + 1];
+                st.opp_3p[p] = c.pos[p * 4 + 2];
+                st.ga_3p[p]  = c.pos[p * 4 + 3];
+            }
+            st.frag_sum = c.adna.frag_sum;
+            st.p_anc_bp = c.adna.p_anc_bp;
+            st.p_mod_bp = c.adna.p_mod_bp;
+            pooled[ci].merge(c);
+        }
+    }
+    std::vector<bin2::DamageProfile> profiles(N);
+    for (size_t ci = 0; ci < N; ci++)
+        profiles[ci] = finalize_damage_counts(pooled[ci], (float)contigs[ci].second.length(), n_terminal);
+    return profiles;
+}
+
+// Per-sample feature vector (kSampleFeatDim values per sample):
+//   C→T 5' pos1, pos2; G→A 3' pos1, pos2 (shrunk toward the contig's pooled raw rate);
+//   log1p(p_anc-weighted depth)/5, log1p((1-p_anc)-weighted depth)/5;
+//   mean fragment length/150 (shrunk toward the pooled mean).
+std::vector<float> sample_damage_features(const SampleDamageStats& st,
+                                          const bin2::DamageProfile& pooled,
+                                          float contig_len) {
+    auto pooled_rate = [](uint64_t k, uint64_t n) { return n > 0 ? double(k) / double(n) : 0.0; };
+    auto shrunk = [&](int k, int n, double prior) {
+        return float((k + kSampleRatePseudoOpp * prior) / (n + kSampleRatePseudoOpp));
+    };
+    std::vector<float> f;
+    f.reserve(kSampleFeatDim);
+    for (int p = 0; p < 2; p++)
+        f.push_back(shrunk(st.ct_5p[p], st.opp_5p[p], pooled_rate(pooled.n_ct_5p[p], pooled.n_opp_5p[p])));
+    for (int p = 0; p < 2; p++)
+        f.push_back(shrunk(st.ga_3p[p], st.opp_3p[p], pooled_rate(pooled.n_ga_3p[p], pooled.n_opp_3p[p])));
+    const double L = std::max(1.0f, contig_len);
+    f.push_back(float(std::log1p(st.p_anc_bp / L) / 5.0));
+    f.push_back(float(std::log1p(st.p_mod_bp / L) / 5.0));
+    const double frag = (st.frag_sum + kSampleFragPseudoReads * pooled.frag_len_mean) /
+                        (st.n_reads + kSampleFragPseudoReads);
+    f.push_back(float(frag / 150.0));
+    return f;
+}
+
 // Compute mean and variance from depth array for a given range [start, end)
+template <typename T>
 std::pair<double, double> compute_range_coverage(
-    const std::vector<uint32_t>& depth, int start, int end) {
+    const std::vector<T>& depth, int start, int end) {
 
     if (start < 0 || end <= start || end > static_cast<int>(depth.size())) {
         // Invalid range, return zeros
@@ -762,6 +1081,8 @@ int run_bin2(const Bin2Config& config) {
     // ========================================
     if (!config.embeddings_file.empty()) {
         log.info("Loading pre-computed embeddings from " + config.embeddings_file);
+        if (config.edge_mismatch_penalty)
+            log.info("--edge-mismatch-penalty is not applied with pre-computed embeddings (no damage/TNF inputs here)");
         auto [emb_names, embeddings] = load_embeddings_tsv(config.embeddings_file);
         if (embeddings.empty() || embeddings[0].empty()) {
             std::cerr << "Error: No embeddings loaded or empty dimensions\n";
@@ -1008,11 +1329,45 @@ int run_bin2(const Bin2Config& config) {
         }
     }
 
+    // Co-assembly mode: one BAM per sample, all mapped to the same contigs.
+    const int S = std::max<int>(1, static_cast<int>(config.bam_paths.size()));
+    const bool multi = S > 1;
+    // --damage-curve: comma list, one curve per --bam in the same order
+    std::vector<amber::bin2::DamageCurve> dcurves;
+    if (!config.damage_curve.empty()) {
+        const std::vector<std::string> paths = split_curve_list(config.damage_curve);
+        if (static_cast<int>(paths.size()) != S || config.min_read_identity <= 0.0) {
+            std::cerr << "Error: --damage-curve needs one curve per BAM (" << S << ") and --min-read-identity > 0\n";
+            return 1;
+        }
+        for (int s = 0; s < S; s++) {
+            try { dcurves.push_back(amber::bin2::load_damage_curve(paths[s])); }
+            catch (const std::exception& e) { std::cerr << "Error: " << e.what() << "\n"; return 1; }
+            log.info("Damage-posterior identity: curve " + paths[s] + " for BAM " + std::to_string(s) + " (" +
+                     std::to_string(dcurves[s].p5.size()) + " 5' / " + std::to_string(dcurves[s].p3.size()) + " 3' positions)");
+        }
+    }
+    const amber::bin2::DamageCurve* dcp = dcurves.empty() ? nullptr : &dcurves[0];
+    if (multi) {
+        log.info("Co-assembly mode: " + std::to_string(S) + " samples");
+        for (int s = 0; s < S; s++) {
+            std::string err = check_bam_matches_contigs(config.bam_paths[s], contigs);
+            if (!err.empty()) {
+                std::cerr << "Error: " << err << "\n";
+                return 1;
+            }
+            log.info("  sample " + config.sample_labels[s] + ": " + config.bam_paths[s]);
+        }
+    }
+
     // Load coverage and variance using COMEBin-style (no identity filter, like bedtools genomecov)
+    // Co-assembly mode loads per-sample coverage later, one BAM at a time (needs substring views).
     std::unordered_map<std::string, CoverageWithVariance> cov_map;
-    if (!config.bam_path.empty() && std::filesystem::exists(config.bam_path)) {
-        log.info("Loading coverage from BAM (AMBER BAM loading: no identity filter, all reads)");
-        cov_map = load_coverage_comebin_style(config.bam_path, contigs, config.threads);
+    if (!multi && !config.bam_path.empty() && std::filesystem::exists(config.bam_path)) {
+        log.info(config.min_read_identity > 0.0
+                     ? "Loading coverage from BAM (damage-masked read identity >= " + std::to_string(config.min_read_identity) + ")"
+                     : std::string("Loading coverage from BAM (AMBER BAM loading: no identity filter, all reads)"));
+        cov_map = load_coverage_comebin_style(config.bam_path, contigs, config.threads, config.min_read_identity, config.coverage_mode, dcp);
         for (size_t i = 0; i < contigs.size(); i++) {
             auto it = cov_map.find(contigs[i].first);
             if (it != cov_map.end()) {
@@ -1025,10 +1380,19 @@ int run_bin2(const Bin2Config& config) {
     // Extract aDNA damage profiles (AMBER-specific features)
     // Always extract for aDNA features; use_damage_infonce controls InfoNCE weighting
     std::vector<bin2::DamageProfile> damage_profiles;
+    std::vector<std::vector<SampleDamageStats>> sample_dmg_stats;  // co-assembly only: [contig][sample]
     if (!config.bam_path.empty() && std::filesystem::exists(config.bam_path)) {
         log.info("Extracting aDNA damage profiles from BAM (C→T at 5', G→A at 3', fragment length, mismatch spectrum)");
-        auto damage_map = extract_damage_profiles(config.bam_path, contigs, config.threads,
-                                                   config.damage_positions);
+        std::unordered_map<std::string, bin2::DamageProfile> damage_map;
+        if (multi) {
+            auto pooled = extract_damage_profiles_multi(config.bam_paths, contigs, config.threads,
+                                                        config.damage_positions, sample_dmg_stats);
+            for (size_t i = 0; i < contigs.size(); i++) damage_map[contigs[i].first] = pooled[i];
+            log.info("Pooled damage profiles over " + std::to_string(S) + " samples");
+        } else {
+            damage_map = extract_damage_profiles(config.bam_path, contigs, config.threads,
+                                                 config.damage_positions);
+        }
         damage_profiles.resize(contigs.size());
         float total_neff = 0.0f;
         int n_informative = 0;
@@ -1121,6 +1485,80 @@ int run_bin2(const Bin2Config& config) {
         log.info("Saved smiley plot data to " + config.output_dir + "/smiley_plot_rates.tsv");
     }
 
+    // Co-assembly: per-sample damage/length block appended after encoding (like the pooled
+    // aDNA block). Scaled by 1/sqrt(S) so its share of the L2-normalised vector does not grow
+    // with the number of samples.
+    std::vector<std::vector<float>> sample_feats;  // [contig][S * kSampleFeatDim]
+    if (multi && !sample_dmg_stats.empty()) {
+        const float w = 1.0f / std::sqrt(static_cast<float>(S));
+        sample_feats.resize(contigs.size());
+        std::ofstream out(config.output_dir + "/damage_per_sample.tsv");
+        out << "contig\tsample\tn_reads\topp_5p_1\tct_5p_1\topp_5p_2\tct_5p_2\topp_3p_1\tga_3p_1"
+               "\topp_3p_2\tga_3p_2\tp_anc_depth\tp_mod_depth\tf_ct1\tf_ct2\tf_ga1\tf_ga2"
+               "\tf_log_anc_depth\tf_log_mod_depth\tf_frag_mean\n";
+        for (size_t i = 0; i < contigs.size(); i++) {
+            const float len = static_cast<float>(contigs[i].second.length());
+            for (int s = 0; s < S; s++) {
+                const auto& st = sample_dmg_stats[i][s];
+                auto f = sample_damage_features(st, damage_profiles[i], len);
+                out << contigs[i].first << "\t" << config.sample_labels[s] << "\t" << st.n_reads;
+                for (int p = 0; p < 2; p++) out << "\t" << st.opp_5p[p] << "\t" << st.ct_5p[p];
+                for (int p = 0; p < 2; p++) out << "\t" << st.opp_3p[p] << "\t" << st.ga_3p[p];
+                out << "\t" << st.p_anc_bp / len << "\t" << st.p_mod_bp / len;
+                for (float v : f) out << "\t" << v;
+                out << "\n";
+                for (float v : f) sample_feats[i].push_back(v * w);
+            }
+        }
+        log.info("Per-sample damage features: " + std::to_string(S) + " x " +
+                 std::to_string(kSampleFeatDim) + " dims (weight 1/sqrt(S)); wrote damage_per_sample.tsv");
+    }
+
+    // --logcov-weight: per sample, x = ln((n + 0.5) / L) from the damage-pass read count n, robust z over all contigs
+    // ((x - median) / (1.4826 MAD)), damped by n / (n + 10), scaled by W / sqrt(S). Appended after the L2-normalised
+    // clustering embedding, which is then renormalised. Off by default; needs per-sample counts (co-assembly).
+    std::vector<std::vector<float>> logcov_feats;  // [contig][S]
+    if (config.logcov_weight > 0.0f) {
+        if (multi && !sample_dmg_stats.empty()) {
+            const size_t n = contigs.size();
+            const double w = config.logcov_weight / std::sqrt(static_cast<double>(S));
+            auto median = [](std::vector<double> v) {
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                return v[v.size() / 2];
+            };
+            logcov_feats.assign(n, std::vector<float>(S));
+            for (int s = 0; s < S; s++) {
+                std::vector<double> x(n), dev(n);
+                for (size_t i = 0; i < n; i++)
+                    x[i] = std::log((sample_dmg_stats[i][s].n_reads + 0.5) /
+                                    std::max<double>(1.0, contigs[i].second.length()));
+                const double m = median(x);
+                for (size_t i = 0; i < n; i++) dev[i] = std::abs(x[i] - m);
+                const double sd = std::max(1.4826 * median(dev), 1e-9);
+                for (size_t i = 0; i < n; i++) {
+                    const double c = sample_dmg_stats[i][s].n_reads;
+                    logcov_feats[i][s] = static_cast<float>(w * (x[i] - m) / sd * c / (c + 10.0));
+                }
+            }
+            log.info("Log-coverage block: " + std::to_string(S) + " dims, weight " +
+                     std::to_string(config.logcov_weight) + " / sqrt(S)");
+        } else {
+            log.info("--logcov-weight ignored: needs >= 2 BAMs (per-sample counts)");
+        }
+    }
+    auto append_logcov = [&](std::vector<std::vector<float>>& embs) {
+        if (logcov_feats.empty()) return;
+        for (size_t i = 0; i < embs.size(); i++) {
+            embs[i].insert(embs[i].end(), logcov_feats[i].begin(), logcov_feats[i].end());
+            if (!config.l2_normalize) continue;
+            float norm = 0.0f;
+            for (float v : embs[i]) norm += v * v;
+            norm = std::sqrt(norm);
+            if (norm > 1e-10f)
+                for (float& v : embs[i]) v /= norm;
+        }
+    };
+
     // Early SCG marker scan — provides marker_hits_by_contig for InfoNCE training.
     // Moved before the training block so contig-marker pairs are available for
     // SCG hard negative mining. Runs once; original post-training location is guarded.
@@ -1145,7 +1583,7 @@ int run_bin2(const Bin2Config& config) {
 
     // COMEBin-style encoding
     std::vector<std::vector<float>> embeddings;
-    std::vector<std::vector<float>> raw_features;  // n_contigs × 138, saved to .abin
+    std::vector<std::vector<float>> raw_features;  // n_contigs × (2S + 136), saved to .abin
     auto train_start = std::chrono::steady_clock::now();
 
     // Compute N50 for temperature selection (COMEBin: 0.07 if N50>10kb, else 0.15)
@@ -1165,17 +1603,6 @@ int run_bin2(const Bin2Config& config) {
         }
     }
     log.info("Assembly N50: " + std::to_string(n50) + " bp");
-
-    // COMEBin-style coverage normalization: (cov + 1e-5) / max(cov + 1e-5)
-    // Also compute variance max for sqrt(var) normalization
-    double cov_max = 1e-5;
-    double var_max = 1e-5;
-    for (size_t i = 0; i < coverages.size(); i++) {
-        cov_max = std::max(cov_max, coverages[i] + 1e-5);
-        var_max = std::max(var_max, std::sqrt(variances[i] + 1e-5));
-    }
-    log.info("Coverage normalization: cov_max=" + std::to_string(cov_max) +
-             ", var_max=" + std::to_string(var_max));
 
     // COMEBin-compatible encoder with substring augmentation
     log.info("Training AMBER contrastive encoder with substring augmentation");
@@ -1212,91 +1639,138 @@ int run_bin2(const Bin2Config& config) {
 
         int N = contigs.size();
 
-        // Per-position depth already loaded during coverage extraction (single BAM pass)
-        log.info("Computing per-view coverage from pre-loaded depth arrays...");
+        // Compute per-view coverage/variance for all contigs, per sample
+        // view_coverages[s][v][i] = coverage of contig i in view v from sample s
+        std::vector<std::vector<std::vector<double>>> view_coverages(
+            S, std::vector<std::vector<double>>(n_views, std::vector<double>(N)));
+        std::vector<std::vector<std::vector<double>>> view_variances = view_coverages;
 
-        // Compute per-view coverage/variance for all contigs
-        // view_coverages[v][i] = coverage for contig i in view v
-        std::vector<std::vector<double>> view_coverages(n_views);
-        std::vector<std::vector<double>> view_variances(n_views);
-        for (int v = 0; v < n_views; v++) {
-            view_coverages[v].resize(N);
-            view_variances[v].resize(N);
-        }
-
-        // View 0: Use full-contig coverage (same as original)
-        for (int i = 0; i < N; i++) {
-            view_coverages[0][i] = coverages[i];
-            view_variances[0][i] = variances[i];
-        }
-
-        // Views 1+: Compute from substring region using pre-loaded per-position depth
-        for (int v = 1; v < n_views; v++) {
+        auto fill_views = [&](int s, const std::unordered_map<std::string, CoverageWithVariance>& cm,
+                              const std::vector<double>& full_cov, const std::vector<double>& full_var) {
+            auto& vc = view_coverages[s];
+            auto& vv = view_variances[s];
+            // View 0: Use full-contig coverage (same as original)
             for (int i = 0; i < N; i++) {
-                const auto& info = substring_info[v][i];
-                if (info.start < 0) {
-                    // Full contig (sequence too short for substring)
-                    view_coverages[v][i] = coverages[i];
-                    view_variances[v][i] = variances[i];
-                } else {
-                    // Compute coverage from substring region using cov_map (loaded earlier)
-                    auto it = cov_map.find(contigs[i].first);
-                    if (it != cov_map.end() && !it->second.per_position_depth.empty()) {
-                        auto [mean, var] = compute_range_coverage(it->second.per_position_depth, info.start, info.end);
-                        view_coverages[v][i] = mean;
-                        view_variances[v][i] = var;
+                vc[0][i] = full_cov[i];
+                vv[0][i] = full_var[i];
+            }
+            // Views 1+: Compute from substring region using pre-loaded per-position depth
+            for (int v = 1; v < n_views; v++) {
+                for (int i = 0; i < N; i++) {
+                    const auto& info = substring_info[v][i];
+                    if (info.start < 0) {
+                        // Full contig (sequence too short for substring)
+                        vc[v][i] = full_cov[i];
+                        vv[v][i] = full_var[i];
                     } else {
-                        // Fallback if no depth data
-                        view_coverages[v][i] = coverages[i];
-                        view_variances[v][i] = variances[i];
+                        auto it = cm.find(contigs[i].first);
+                        if (it != cm.end() && !it->second.per_position_depth.empty()) {
+                            const auto& c = it->second;
+                            auto [mean, var] = c.per_position_wdepth.empty()
+                                ? compute_range_coverage(c.per_position_depth, info.start, info.end)
+                                : compute_range_coverage(c.per_position_wdepth, info.start, info.end);
+                            vc[v][i] = mean;
+                            vv[v][i] = var;
+                        } else {
+                            // Fallback if no depth data
+                            vc[v][i] = full_cov[i];
+                            vv[v][i] = full_var[i];
+                        }
                     }
                 }
             }
+        };
+
+        if (!multi) {
+            // Per-position depth already loaded during coverage extraction (single BAM pass)
+            log.info("Computing per-view coverage from pre-loaded depth arrays...");
+            fill_views(0, cov_map, coverages, variances);
+        } else {
+            // One BAM at a time: depth arrays of a single sample in memory, reduced to views, freed.
+            std::vector<std::vector<double>> mean_s(S), var_s(S);
+            for (int s = 0; s < S; s++) {
+                log.info("Coverage for sample " + config.sample_labels[s]);
+                auto cm = load_sample_coverage(config.bam_paths, dcurves, s, contigs, config.threads, config.min_read_identity,
+                                               config.coverage_mode);
+                if (cm.size() != contigs.size()) {
+                    std::cerr << "Error: coverage missing for " << (contigs.size() - cm.size())
+                              << " contigs in " << config.bam_paths[s] << "\n";
+                    return 1;
+                }
+                mean_s[s].resize(N);
+                var_s[s].resize(N);
+                for (int i = 0; i < N; i++) {
+                    const auto& c = cm.at(contigs[i].first);
+                    mean_s[s][i] = c.mean;
+                    var_s[s][i] = c.variance;
+                }
+                fill_views(s, cm, mean_s[s], var_s[s]);
+            }
+            // Summed depth over samples: used for bin_stats mean_coverage
+            for (int i = 0; i < N; i++) {
+                coverages[i] = 0.0;
+                for (int s = 0; s < S; s++) coverages[i] += mean_s[s][i];
+            }
+            std::ofstream cov_out(config.output_dir + "/coverage_per_sample.tsv");
+            cov_out << "contig";
+            for (int s = 0; s < S; s++)
+                cov_out << "\t" << config.sample_labels[s] << "_mean\t" << config.sample_labels[s] << "_var";
+            cov_out << "\n";
+            for (int i = 0; i < N; i++) {
+                cov_out << contigs[i].first;
+                for (int s = 0; s < S; s++) cov_out << "\t" << mean_s[s][i] << "\t" << var_s[s][i];
+                cov_out << "\n";
+            }
+            log.info("Wrote coverage_per_sample.tsv");
         }
 
         // Compute GLOBAL normalization across ALL views (COMEBin stacks all views first)
         // CRITICAL FIX: COMEBin stacks all n_views*N samples, then normalizes by SINGLE global max
         // Previous code was wrong - used per-view max which breaks contrastive learning signal
-        double global_cov_max = 1e-10;
-        double global_var_max = 1e-10;
-        for (int v = 0; v < n_views; v++) {
-            for (int i = 0; i < N; i++) {
-                global_cov_max = std::max(global_cov_max, view_coverages[v][i] + 1e-5);
-                global_var_max = std::max(global_var_max, std::sqrt(view_variances[v][i]) + 1e-5);
+        // Multi-sample: one max per sample column (COMEBin get_augfeature.py: covMats.max(axis=0))
+        std::vector<double> global_cov_max(S, 1e-10);
+        std::vector<double> global_var_max(S, 1e-10);
+        for (int s = 0; s < S; s++) {
+            for (int v = 0; v < n_views; v++) {
+                for (int i = 0; i < N; i++) {
+                    global_cov_max[s] = std::max(global_cov_max[s], view_coverages[s][v][i] + 1e-5);
+                    global_var_max[s] = std::max(global_var_max[s], std::sqrt(view_variances[s][v][i]) + 1e-5);
+                }
             }
+            log.info("Global coverage normalization (all views) - cov_max=" + std::to_string(global_cov_max[s]) +
+                     ", var_max=" + std::to_string(global_var_max[s]));
         }
 
-        log.info("Global coverage normalization (all views) - cov_max=" + std::to_string(global_cov_max) +
-                 ", var_max=" + std::to_string(global_var_max));
-
         // Convert to tensors - ONLY view-specific features for contrastive learning
-        // COMEBin feature order: [sqrt(var), cov, TNF] = 138 dims
+        // COMEBin feature order: [sqrt(var) x S, cov x S, TNF] = 2S + 136 dims (138 for one BAM)
         // NOTE: aDNA features are contig-level (same across views) so they break contrastive learning
         // They will be added to embeddings AFTER encoding, before clustering
         std::vector<torch::Tensor> view_tensors;
         bool has_adna = !damage_profiles.empty() && damage_profiles.size() == static_cast<size_t>(N);
-        int D = 138;  // View-specific features only
+        const int D = 2 * S + 136;  // View-specific features only
 
         if (has_adna) {
             log.info("aDNA features will be concatenated to embeddings after encoding (not used in contrastive training)");
         }
 
+        const auto t_views = std::chrono::steady_clock::now();
         for (int v = 0; v < n_views; v++) {
             torch::Tensor view_data = torch::zeros({N, D});
+            auto acc = view_data.accessor<float, 2>();
             for (int i = 0; i < N; i++) {
-                // sqrt(variance) FIRST (index 0) - GLOBAL normalization
-                float sqrt_var = static_cast<float>((std::sqrt(view_variances[v][i]) + 1e-5) / global_var_max);
-                view_data[i][0] = sqrt_var;
-                // Coverage (index 1) - GLOBAL normalization
-                float norm_cov = static_cast<float>((view_coverages[v][i] + 1e-5) / global_cov_max);
-                view_data[i][1] = norm_cov;
-                // TNF features (indices 2-137) - varies per view (substring augmentation)
-                for (int j = 0; j < 136; j++) {
-                    view_data[i][j + 2] = tnf_views[v][i][j];
+                for (int s = 0; s < S; s++) {
+                    // sqrt(variance) FIRST (indices 0..S-1) - GLOBAL normalization
+                    acc[i][s] = static_cast<float>((std::sqrt(view_variances[s][v][i]) + 1e-5) / global_var_max[s]);
+                    // Coverage (indices S..2S-1) - GLOBAL normalization
+                    acc[i][S + s] = static_cast<float>((view_coverages[s][v][i] + 1e-5) / global_cov_max[s]);
                 }
+                // TNF features (indices 2S..2S+135) - varies per view (substring augmentation)
+                for (int j = 0; j < 136; j++) acc[i][j + 2 * S] = tnf_views[v][i][j];
             }
             view_tensors.push_back(view_data);
         }
+        log.info("Timer: view tensors " + std::to_string(secs_since(t_views)) + " s");
+        const auto t_dump = std::chrono::steady_clock::now();
 
         // Dump view 0 features for comparison with COMEBin
         {
@@ -1318,8 +1792,11 @@ int run_bin2(const Bin2Config& config) {
             fout.close();
             log.info("Dumped view 0 features to " + feature_file);
         }
+        log.info("Timer: view 0 TSV dump " + std::to_string(secs_since(t_dump)) + " s");
 
-        // Create COMEBin encoder
+        // P0a: seed Torch before the encoder is constructed (Linear layers draw their initial weights here);
+        // --legacy-encoder-init restores the old order (seed set later in the AmberTrainer constructor only)
+        if (!config.legacy_encoder_init) torch::manual_seed(config.encoder_seed);
         bin2::AmberEncoder amber_encoder(
             D,                        // input: var(1) + cov(1) + TNF(136) = 138 (COMEBin order)
             config.embedding_dim,     // output: 128
@@ -1348,6 +1825,7 @@ int run_bin2(const Bin2Config& config) {
         trainer_config.use_damage_infonce = config.use_damage_infonce;
         trainer_config.damage_lambda = config.damage_lambda;
         trainer_config.damage_wmin = config.damage_wmin;
+        trainer_config.damage_push = config.damage_push;
         // SCG hard negative mining settings
         trainer_config.use_scg_infonce = config.use_scg_infonce;
         trainer_config.scg_boost       = config.scg_boost;
@@ -1375,17 +1853,52 @@ int run_bin2(const Bin2Config& config) {
             trainer.train_multiview(amber_encoder, view_tensors);
         }
 
-        // Encode using original features (view 0) - 138 dims
+        // COMEBin-style coverage normalization of full-contig values: (cov + 1e-5) / max(cov + 1e-5)
+        // Also compute variance max for sqrt(var) normalization (one max per sample)
+        std::vector<double> cov_max(S, 1e-5);
+        std::vector<double> var_max(S, 1e-5);
+        for (int s = 0; s < S; s++) {
+            for (int i = 0; i < N; i++) {
+                cov_max[s] = std::max(cov_max[s], view_coverages[s][0][i] + 1e-5);
+                var_max[s] = std::max(var_max[s], std::sqrt(view_variances[s][0][i] + 1e-5));
+            }
+            log.info("Coverage normalization: cov_max=" + std::to_string(cov_max[s]) +
+                     ", var_max=" + std::to_string(var_max[s]));
+        }
+
+        // Encode using original features (view 0) - D = 2S + 136 dims
+        // P0b: by default the encoder sees exactly the training-normalised view-0 tensor (global all-view maxima, epsilon
+        // outside sqrt); --legacy-encode-scaler restores the old view-0-only maxima with epsilon inside sqrt.
         std::vector<std::vector<float>> encode_features(N);
-        for (int i = 0; i < N; i++) {
-            encode_features[i].resize(D);  // D = 138
-            // sqrt(variance) FIRST (index 0) - MetaBAT2-style
-            encode_features[i][0] = static_cast<float>((std::sqrt(variances[i]) + 1e-5) / var_max);
-            // Coverage (index 1) - MetaBAT2-style
-            encode_features[i][1] = static_cast<float>((coverages[i] + 1e-5) / cov_max);
-            // TNF features (indices 2-137)
+        if (!config.legacy_encode_scaler) {
+            auto v0 = view_tensors[0].accessor<float, 2>();
+            for (int i = 0; i < N; i++) {
+                encode_features[i].resize(D);
+                for (int d = 0; d < D; d++) encode_features[i][d] = v0[i][d];
+            }
+        }
+        for (int i = 0; config.legacy_encode_scaler && i < N; i++) {
+            encode_features[i].resize(D);
+            for (int s = 0; s < S; s++) {
+                // sqrt(variance) FIRST (indices 0..S-1) - MetaBAT2-style
+                encode_features[i][s] = static_cast<float>((std::sqrt(view_variances[s][0][i]) + 1e-5) / var_max[s]);
+                // Coverage (indices S..2S-1) - MetaBAT2-style
+                encode_features[i][S + s] = static_cast<float>((view_coverages[s][0][i] + 1e-5) / cov_max[s]);
+            }
+            // TNF features (indices 2S..2S+135)
             for (int j = 0; j < 136; j++) {
-                encode_features[i][j + 2] = tnf_views[0][i][j];
+                encode_features[i][j + 2 * S] = tnf_views[0][i][j];
+            }
+        }
+        if (std::getenv("AMBER_DUMP_ENCODE_INPUT")) {  // P0b check: same format as amber_features_view0.tsv
+            std::ofstream fout(config.output_dir + "/amber_encode_input.tsv");
+            fout << "contig";
+            for (int d = 0; d < D; d++) fout << "\tf" << d;
+            fout << "\n";
+            for (int i = 0; i < N; i++) {
+                fout << contigs[i].first;
+                for (int d = 0; d < D; d++) fout << "\t" << encode_features[i][d];
+                fout << "\n";
             }
         }
         raw_features = encode_features;
@@ -1416,6 +1929,11 @@ int run_bin2(const Bin2Config& config) {
                 embeddings[i].push_back(dmg.mm_5p_other);
                 embeddings[i].push_back(dmg.mm_3p_other);
             }
+        }
+        if (!sample_feats.empty()) {
+            log.info("Concatenating " + std::to_string(sample_feats[0].size()) + " per-sample damage features");
+            for (int i = 0; i < N; i++)
+                embeddings[i].insert(embeddings[i].end(), sample_feats[i].begin(), sample_feats[i].end());
         }
 
         // Append 9 multi-scale CGR features (scale-transition entropy/occupancy/lacunarity)
@@ -1454,6 +1972,7 @@ int run_bin2(const Bin2Config& config) {
             }
         }
     }
+    append_logcov(embeddings);
 
     // Load or auto-generate seed markers (marker_hits_by_contig pre-populated by early scan above)
     std::unordered_set<std::string> seed_set;
@@ -1620,6 +2139,7 @@ int run_bin2(const Bin2Config& config) {
         leiden_config.initial_membership = initial_membership;
         leiden_config.use_fixed_membership = true;
         leiden_config.is_membership_fixed = is_membership_fixed;
+        dump_labels("s0_init", contigs, initial_membership);
     }
 
     // MarkerIndex and CheckM estimator: built once, shared across all runs.
@@ -1659,7 +2179,22 @@ int run_bin2(const Bin2Config& config) {
 
     // Helper 1: Build kNN graph and compute edges (THREAD-SAFE, expensive O(N log N))
     // Can be called in parallel for different embedding sets.
-    auto build_knn_and_edges = [&](const std::vector<std::vector<float>>& run_emb)
+    std::vector<bin2::edge_mismatch::Terminal> mm_term;
+    if (config.edge_mismatch_penalty) {
+        if (damage_profiles.size() == contigs.size())
+            for (const auto& d : damage_profiles)
+                mm_term.push_back({d.n_ct_5p[0] + d.n_ga_3p[0], d.n_opp_5p[0] + d.n_opp_3p[0]});
+        log.info(std::string("Edge mismatch penalty on: damage term ") + (mm_term.empty() ? "off (no damage profiles)" : "on") +
+                 ", TNF term on; z > 3 per term multiplies the edge weight by exp(-3)");
+        dump_mismatch_inputs(contigs.size(), mm_term, tnf_features);
+    }
+
+    // raw_edges, when given, receives the edges before the SCG and mismatch reweighting: the same graph the
+    // post-clustering confidence scorer builds from the same embeddings, so it can be reused there.
+    auto build_knn_and_edges = [&](const std::vector<std::vector<float>>& run_emb,
+                                   std::vector<uint8_t>* mm_flags = nullptr,
+                                   std::vector<bin2::WeightedEdge>* raw_edges = nullptr,
+                                   const std::string& tag = "")
         -> std::vector<bin2::WeightedEdge> {
         // Build kNN
         bin2::KnnConfig knn_config;
@@ -1667,16 +2202,24 @@ int run_bin2(const Bin2Config& config) {
         knn_config.ef_search = 1000;
         knn_config.M = 16;
         knn_config.random_seed = config.random_seed;
+        auto t0 = std::chrono::steady_clock::now();
         bin2::HnswKnnIndex knn_index(knn_config);
         knn_index.build(run_emb);
+        const double t_build = secs_since(t0);
+        t0 = std::chrono::steady_clock::now();
         auto run_neighbors = knn_index.query_all();
+        const double t_query = secs_since(t0);
 
         // Compute edges
+        t0 = std::chrono::steady_clock::now();
         bin2::GraphConfig graph_config;
         graph_config.bandwidth = config.bandwidth;
         graph_config.partgraph_ratio = config.partgraph_ratio;
         bin2::DamageAwareEdgeWeighter weighter(graph_config);
         auto run_edges = weighter.compute_edges(run_neighbors, config.partgraph_ratio);
+        if (raw_edges) *raw_edges = run_edges;
+        std::cerr << ("[timer] " + tag + " hnsw_build_s=" + std::to_string(t_build) + " hnsw_query_s=" +
+                      std::to_string(t_query) + " edges_s=" + std::to_string(secs_since(t0)) + "\n");
 
         // SCG complement edge bonus
         if (!scg_lookup.empty()) {
@@ -1701,14 +2244,18 @@ int run_bin2(const Bin2Config& config) {
                     e.w *= std::exp(-kSharedPenalty * n_shared);
             }
         }
+        if (config.edge_mismatch_penalty)
+            std::cerr << mismatch_summary(bin2::edge_mismatch::apply(run_edges, contigs.size(), mm_term, tnf_features,
+                                                                     mm_flags)) + "\n";
         return run_edges;
     };
 
-    // Helper 2: Run Leiden clustering on pre-built edges (NOT THREAD-SAFE due to igraph)
-    // Must be called sequentially.
+    // Helper 2: Run Leiden clustering on pre-built edges. Each call owns its igraph objects (igraph is built
+    // thread-safe), so concurrent calls are independent; restart_workers runs seed-sweep candidates concurrently.
     auto run_leiden_on_edges = [&](const std::vector<bin2::WeightedEdge>& run_edges,
                                    const std::vector<std::vector<float>>& run_emb,
-                                   const std::string& run_label) -> std::vector<int> {
+                                   const std::string& run_label, int restart_workers) -> std::vector<int> {
+        const auto t_leiden = std::chrono::steady_clock::now();
         // Build backend and cluster
         std::unique_ptr<bin2::ILeidenBackend> run_backend;
         bin2::QualityLeidenBackend* run_qb = nullptr;
@@ -1724,6 +2271,7 @@ int run_bin2(const Bin2Config& config) {
             qcfg.phase4e_entry_contamination = config.phase4e_entry_contamination;
             qcfg.phase4e_sigma_threshold     = config.phase4e_sigma_threshold;
             qcfg.skip_phase2         = true;
+            qcfg.restart_workers     = restart_workers;
             qb->set_quality_config(qcfg);
             run_qb = qb.get();
             run_backend = std::move(qb);
@@ -1733,12 +2281,19 @@ int run_bin2(const Bin2Config& config) {
 
         auto run_result = run_backend->cluster(run_edges, static_cast<int>(contigs.size()), leiden_config);
         std::vector<int> run_labels = run_result.labels;
+        std::string tag = run_label.substr(run_label.size() - 3, 1);  // "Leiden run k/R" -> k
+        dump_labels("s1_restart_run" + tag, contigs, run_labels);
+        const double t_cluster = secs_since(t_leiden);
 
         // Phase 4 decontamination per run
+        const auto t_decon = std::chrono::steady_clock::now();
         if (run_qb && bin2_checkm_est.has_marker_sets()) {
             run_qb->set_embeddings(&run_emb);
             run_qb->decontaminate(run_labels, leiden_config, 0.0f);
         }
+        dump_labels("s2_decontam_run" + tag, contigs, run_labels);
+        std::cerr << ("[timer] " + run_label + " leiden_s=" + std::to_string(t_cluster) + " decontam_s=" +
+                      std::to_string(secs_since(t_decon)) + "\n");
 
         log.info(run_label + ": " + std::to_string(run_result.num_clusters) + " clusters (modularity=" +
                  std::to_string(run_result.modularity) + ")");
@@ -1773,6 +2328,9 @@ int run_bin2(const Bin2Config& config) {
                 embs[i].push_back(dmg.mm_3p_other);
             }
         }
+        if (!sample_feats.empty())
+            for (int i = 0; i < N; i++)
+                embs[i].insert(embs[i].end(), sample_feats[i].begin(), sample_feats[i].end());
         for (int i = 0; i < N; i++) {
             float w = bin2::MultiScaleCGRExtractor::length_weight(sequences[i].size());
             for (float f : cgr_feats_cached[i].to_vector())
@@ -1787,11 +2345,13 @@ int run_bin2(const Bin2Config& config) {
                     for (float& v : emb) v /= norm;
             }
         }
+        append_logcov(embs);
     };
 
     // Per-encoder partition consensus: each encoder run produces its own
     // kNN → edges → Leiden → Phase4 labels. When R>1, merge via co-binning vote.
     std::vector<int> labels;
+    std::vector<bin2::WeightedEdge> conf_edges;  // filled from Phase 2 when R > 1, else rebuilt below
 
     if (config.n_encoder_restarts > 1) {
         const int R = config.n_encoder_restarts;
@@ -1815,6 +2375,7 @@ int run_bin2(const Bin2Config& config) {
             log.info("  Encoder " + std::to_string(run + 1) + "/" + std::to_string(R) +
                      " (seed=" + std::to_string(run_seed) + ")");
 
+            if (!config.legacy_encoder_init) torch::manual_seed(run_seed);  // P0a, per restart
             bin2::AmberEncoder run_encoder(D, config.embedding_dim, config.hidden_dim,
                                            config.n_layer, config.dropout, true);
             bin2::AmberTrainer::Config run_tcfg;
@@ -1834,6 +2395,7 @@ int run_bin2(const Bin2Config& config) {
             run_tcfg.use_damage_infonce = config.use_damage_infonce;
             run_tcfg.damage_lambda   = config.damage_lambda;
             run_tcfg.damage_wmin     = config.damage_wmin;
+            run_tcfg.damage_push     = config.damage_push;
             run_tcfg.use_scg_infonce = config.use_scg_infonce;
             run_tcfg.scg_boost       = config.scg_boost;
             run_tcfg.use_scg_supcon  = config.use_scg_supcon;
@@ -1859,15 +2421,24 @@ int run_bin2(const Bin2Config& config) {
         // Phase 2: Run R Leiden pipelines in PARALLEL
         // Run R pipelines in parallel with nested OMP disabled per thread for determinism.
         // Each thread runs its own Leiden with full thread budget; no nested parallelism.
-        log.info("Phase 2: Running " + std::to_string(R) + " Leiden pipelines (parallel, deterministic)");
+        // The thread budget is shared: each pipeline runs its seed-sweep candidates on threads / R workers.
+        const int restart_workers = std::max(1, config.threads / R);
+        log.info("Phase 2: Running " + std::to_string(R) + " Leiden pipelines (parallel, deterministic, " +
+                 std::to_string(restart_workers) + " restart workers each)");
+        const auto t_phase2 = std::chrono::steady_clock::now();
         std::vector<std::vector<int>> all_partitions(R);
+        std::vector<std::vector<bin2::WeightedEdge>> raw_edges(R);
         omp_set_max_active_levels(1);
         #pragma omp parallel for num_threads(R) schedule(static)
         for (int run = 0; run < R; ++run) {
-            auto edges = build_knn_and_edges(all_embeddings[run]);
-            all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run],
-                "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R));
+            const std::string run_label = "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R);
+            std::vector<uint8_t> mm_flags;
+            auto edges = build_knn_and_edges(all_embeddings[run], &mm_flags, &raw_edges[run], run_label);
+            dump_run_graph(run, all_embeddings[run], edges);
+            if (config.edge_mismatch_penalty) dump_run_flags(run, mm_flags);
+            all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run], run_label, restart_workers);
         }
+        log.info("Timer: Phase 2 " + std::to_string(secs_since(t_phase2)) + " s");
 
         // Log partition sizes
         for (int run = 0; run < R; ++run) {
@@ -1877,11 +2448,15 @@ int run_bin2(const Bin2Config& config) {
 
         // Phase 3: Leiden consensus on co-binning affinity graph
         log.info("Phase 3: Leiden consensus (threshold=" + std::to_string(config.consensus_threshold) + ")");
+        const auto t_phase3 = std::chrono::steady_clock::now();
         labels = bin2::partition_consensus(all_partitions, N, config.consensus_threshold, config.resolution);
+        dump_labels("s3_consensus", contigs, labels);
         int n_consensus = *std::max_element(labels.begin(), labels.end()) + 1;
         log.info("  Consensus: " + std::to_string(n_consensus) + " clusters");
+        log.info("Timer: Phase 3 " + std::to_string(secs_since(t_phase3)) + " s");
 
         // Track best embeddings by SCG score for downstream use
+        const auto t_select = std::chrono::steady_clock::now();
         float best_scg_score = -1e30f;
         int best_run_idx = 0;
         for (int run = 0; run < R; ++run) {
@@ -1904,8 +2479,10 @@ int run_bin2(const Bin2Config& config) {
             }
         }
         embeddings = std::move(all_embeddings[best_run_idx]);
+        conf_edges = std::move(raw_edges[best_run_idx]);
         log.info("Using embeddings from run " + std::to_string(best_run_idx + 1) +
                  " (SCG=" + std::to_string(best_scg_score) + ")");
+        log.info("Timer: embedding-run selection " + std::to_string(secs_since(t_select)) + " s");
     } else {
         // Single encoder run (R=1): original flow, no consensus needed.
         // Build kNN
@@ -1958,6 +2535,8 @@ int run_bin2(const Bin2Config& config) {
             log.info("SCG edge bonus: boosted " + std::to_string(n_boosted) +
                      " complementary, penalised " + std::to_string(n_penalised) + " shared-marker edges");
         }
+        if (config.edge_mismatch_penalty)
+            log.info(mismatch_summary(bin2::edge_mismatch::apply(edges, contigs.size(), mm_term, tnf_features)));
 
         // Leiden clustering
         std::unique_ptr<bin2::ILeidenBackend> backend;
@@ -2006,25 +2585,32 @@ int run_bin2(const Bin2Config& config) {
     }
     log.info("Found " + std::to_string(clusters.size()) + " clusters");
 
-    // Post-processing confidence scoring: rebuild edges from final embeddings for scoring.
-    bin2::KnnConfig conf_knn_cfg;
-    conf_knn_cfg.k = config.k;
-    conf_knn_cfg.ef_search = 1000;
-    conf_knn_cfg.M = 16;
-    conf_knn_cfg.random_seed = config.random_seed;
-    bin2::HnswKnnIndex conf_knn_index(conf_knn_cfg);
-    conf_knn_index.build(embeddings);
-    auto conf_neighbors = conf_knn_index.query_all();
-    bin2::GraphConfig conf_graph_cfg;
-    conf_graph_cfg.bandwidth = config.bandwidth;
-    conf_graph_cfg.partgraph_ratio = config.partgraph_ratio;
-    bin2::DamageAwareEdgeWeighter conf_weighter(conf_graph_cfg);
-    auto conf_edges = conf_weighter.compute_edges(conf_neighbors, config.partgraph_ratio);
+    // Post-processing confidence scoring on the unreweighted kNN graph of the final embeddings. With R > 1 that
+    // graph was already built in Phase 2 (same embeddings, kNN and edge settings); otherwise build it here.
+    const auto t_conf = std::chrono::steady_clock::now();
+    const bool conf_reused = !conf_edges.empty();
+    if (!conf_reused) {
+        bin2::KnnConfig conf_knn_cfg;
+        conf_knn_cfg.k = config.k;
+        conf_knn_cfg.ef_search = 1000;
+        conf_knn_cfg.M = 16;
+        conf_knn_cfg.random_seed = config.random_seed;
+        bin2::HnswKnnIndex conf_knn_index(conf_knn_cfg);
+        conf_knn_index.build(embeddings);
+        auto conf_neighbors = conf_knn_index.query_all();
+        bin2::GraphConfig conf_graph_cfg;
+        conf_graph_cfg.bandwidth = config.bandwidth;
+        conf_graph_cfg.partgraph_ratio = config.partgraph_ratio;
+        bin2::DamageAwareEdgeWeighter conf_weighter(conf_graph_cfg);
+        conf_edges = conf_weighter.compute_edges(conf_neighbors, config.partgraph_ratio);
+    }
 
     bin2::BinConfidenceScorer confidence_scorer;
     auto bin_conf = confidence_scorer.score(labels, embeddings, damage_profiles,
                                             scg_lookup, conf_edges);
     log.info("Bin confidence scoring done");
+    log.info(std::string("Timer: confidence (graph ") + (conf_reused ? "reused" : "rebuilt") + ") " +
+             std::to_string(secs_since(t_conf)) + " s");
 
     // Per-bin damage summary: pool raw counts, re-fit damage model, classify
     if (!damage_profiles.empty()) {
