@@ -6,10 +6,20 @@
 #include <iostream>
 #include <string>
 #include <cstring>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <set>
 
 namespace amber {
 
 extern int run_bin2(const Bin2Config& config);
+
+static std::string default_sample_label(const std::string& path) {
+    std::string stem = std::filesystem::path(path).filename().string();
+    if (stem.size() > 4 && stem.compare(stem.size() - 4, 4, ".bam") == 0) stem.resize(stem.size() - 4);
+    return stem;
+}
 
 int cmd_bin(int argc, char** argv) {
     Bin2Config config;
@@ -26,6 +36,11 @@ int cmd_bin(int argc, char** argv) {
                       << "  --contigs FILE         Input contigs FASTA\n"
                       << "  --bam FILE             BAM file (reads mapped to contigs)\n"
                       << "  --output DIR           Output directory\n\n"
+                      << "Co-assembly (multi-sample):\n"
+                      << "  --bam FILE             Repeat once per sample (all mapped to the same contigs)\n"
+                      << "  --bams FILE            List of BAMs, one per line: path[<TAB>label]\n"
+                      << "                         Two or more BAMs enable per-sample coverage and\n"
+                      << "                         per-sample damage/length features\n\n"
                       << "Training:\n"
                       << "  --epochs N             Training epochs (default: 100)\n"
                       << "  --batch-size N         Batch size (default: 1024)\n"
@@ -98,7 +113,25 @@ int cmd_bin(int argc, char** argv) {
             config.contigs_path = argv[++i];
         }
         else if (arg == "--bam" && i + 1 < argc) {
-            config.bam_path = argv[++i];
+            config.bam_paths.push_back(argv[++i]);
+            config.sample_labels.push_back(default_sample_label(config.bam_paths.back()));
+        }
+        else if (arg == "--bams" && i + 1 < argc) {
+            std::ifstream list(argv[++i]);
+            if (!list) {
+                std::cerr << "Error: cannot read --bams file " << argv[i] << "\n";
+                return 1;
+            }
+            std::string line;
+            while (std::getline(list, line)) {
+                while (!line.empty() && std::isspace(static_cast<unsigned char>(line.back()))) line.pop_back();
+                if (line.empty() || line[0] == '#') continue;
+                auto tab = line.find('\t');
+                std::string path = line.substr(0, tab);
+                config.bam_paths.push_back(path);
+                config.sample_labels.push_back(tab == std::string::npos ? default_sample_label(path)
+                                                                        : line.substr(tab + 1));
+            }
         }
         else if (arg == "--output" && i + 1 < argc) {
             config.output_dir = argv[++i];
@@ -259,9 +292,24 @@ int cmd_bin(int argc, char** argv) {
         std::cerr << "Error: --contigs is required\n";
         return 1;
     }
-    if (config.embeddings_file.empty() && config.bam_path.empty()) {
+    if (config.embeddings_file.empty() && config.bam_paths.empty()) {
         std::cerr << "Error: --bam is required (or use --embeddings to skip training)\n";
         return 1;
+    }
+    if (!config.bam_paths.empty()) config.bam_path = config.bam_paths[0];
+    if (config.bam_paths.size() > 1) {
+        std::set<std::string> seen;
+        for (size_t s = 0; s < config.bam_paths.size(); s++) {
+            if (!std::filesystem::exists(config.bam_paths[s])) {
+                std::cerr << "Error: BAM not found: " << config.bam_paths[s] << "\n";
+                return 1;
+            }
+            if (!seen.insert(config.sample_labels[s]).second) {
+                std::cerr << "Error: duplicate sample label '" << config.sample_labels[s]
+                          << "' (give unique labels in the --bams file: path<TAB>label)\n";
+                return 1;
+            }
+        }
     }
     if (config.output_dir.empty()) {
         std::cerr << "Error: --output is required\n";

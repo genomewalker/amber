@@ -3,13 +3,16 @@
 // Included by both bin2.cpp (the implementation) and cmd_bin2.cpp (the CLI).
 
 #include <string>
+#include <vector>
 
 namespace amber {
 
 struct Bin2Config {
     // I/O
     std::string contigs_path;
-    std::string bam_path;
+    std::string bam_path;                    // first BAM (single-sample mode uses only this)
+    std::vector<std::string> bam_paths;      // all BAMs; size() > 1 enables co-assembly mode
+    std::vector<std::string> sample_labels;  // one per entry of bam_paths
     std::string output_dir;
     std::string seed_file;
     std::string hmm_file;
