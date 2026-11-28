@@ -21,4 +21,4 @@ same_as_base "$D/extra" "$D/m.sha" "$D/bins.txt" && ok=0
 same_as_base "$D/same" "$D/none.sha" "$D/bins.txt" && ok=0
 same_as_base "$D/same" "$D/bad.sha" "$D/bins.txt" && ok=0
 SHA256SUM="$D/exit7" same_as_base "$D/same" "$D/m.sha" "$D/bins.txt" && ok=0
-[ $ok = 1 ] && echo "COMPARE_TEST PASS" || echo "COMPARE_TEST FAIL"
+[ $ok = 1 ] && echo "COMPARE_TEST PASS" || { echo "COMPARE_TEST FAIL"; exit 1; }

@@ -12,4 +12,4 @@ ok=1
 help_ok "$D/exit7" "$D/h1" && ok=0
 help_ok "$D/noflag" "$D/h2" && ok=0
 help_ok "$D/good" "$D/h3" || ok=0
-[ $ok = 1 ] && echo "GUARD_TEST PASS" || echo "GUARD_TEST FAIL"
+[ $ok = 1 ] && echo "GUARD_TEST PASS" || { echo "GUARD_TEST FAIL"; exit 1; }

@@ -53,15 +53,20 @@ def bins(d):
 
 
 def qc(p, names):
-    rows = [l.rstrip("\n").split("\t") for l in open(p) if l.strip()]
-    h = rows[0]
-    i, c, x = h.index("Name"), h.index("Completeness"), h.index("Contamination")
+    try:
+        rows = [l.rstrip("\n").split("\t") for l in open(p) if l.strip()]
+        h = rows[0]
+        i, c, x = h.index("Name"), h.index("Completeness"), h.index("Contamination")
+    except (OSError, IndexError, ValueError) as e:
+        raise InputError(f"{p}: unreadable QC header ({e})")
     out = {}
     for r in rows[1:]:
-        n = r[i]
+        try:
+            n, q = r[i], (float(r[c]), float(r[x]))
+        except (IndexError, ValueError):
+            raise InputError(f"{p}: malformed QC row {r[:3]}")
         if n in out:
             raise InputError(f"{p}: duplicate QC name {n}")
-        q = (float(r[c]), float(r[x]))
         if not all(math.isfinite(v) for v in q):
             raise InputError(f"{p}: non-finite QC for {n}")
         out[n] = q
@@ -182,6 +187,6 @@ if __name__ == "__main__":
         sys.exit(0 if selftest(sys.argv[2]) else 1)
     try:
         score(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:])
-    except InputError as e:
+    except (InputError, OSError) as e:
         print(f"INPUT ERROR: {e}")
         sys.exit(2)
