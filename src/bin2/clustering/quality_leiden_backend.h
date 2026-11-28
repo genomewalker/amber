@@ -56,6 +56,7 @@ struct QualityLeidenConfig {
     bool skip_phase2 = false;
 
     int n_threads = 0;  // 0 = use hardware concurrency
+    int restart_workers = 1;  // concurrent seed-sweep candidates; results are reduced in seed order
 
     // Best-of-K bandwidth × seed restart search.
     // Resolution is pinned via calibrate_resolution() first; the bandit then

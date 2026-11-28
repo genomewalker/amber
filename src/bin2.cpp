@@ -759,6 +759,10 @@ std::unordered_map<std::string, bin2::DamageProfile> extract_damage_profiles(
 
 // Fail loudly if a BAM cannot be opened/indexed or does not contain every contig
 // with the right length (all samples must be mapped to the same contig set).
+static double secs_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 // Diagnostic (amber_dump_20261125): write contig -> label per stage when AMBER_DUMP_DIR is set.
 static void dump_labels(const std::string& stage,
                         const std::vector<std::pair<std::string, std::string>>& contigs,
@@ -1749,24 +1753,24 @@ int run_bin2(const Bin2Config& config) {
             log.info("aDNA features will be concatenated to embeddings after encoding (not used in contrastive training)");
         }
 
+        const auto t_views = std::chrono::steady_clock::now();
         for (int v = 0; v < n_views; v++) {
             torch::Tensor view_data = torch::zeros({N, D});
+            auto acc = view_data.accessor<float, 2>();
             for (int i = 0; i < N; i++) {
                 for (int s = 0; s < S; s++) {
                     // sqrt(variance) FIRST (indices 0..S-1) - GLOBAL normalization
-                    float sqrt_var = static_cast<float>((std::sqrt(view_variances[s][v][i]) + 1e-5) / global_var_max[s]);
-                    view_data[i][s] = sqrt_var;
+                    acc[i][s] = static_cast<float>((std::sqrt(view_variances[s][v][i]) + 1e-5) / global_var_max[s]);
                     // Coverage (indices S..2S-1) - GLOBAL normalization
-                    float norm_cov = static_cast<float>((view_coverages[s][v][i] + 1e-5) / global_cov_max[s]);
-                    view_data[i][S + s] = norm_cov;
+                    acc[i][S + s] = static_cast<float>((view_coverages[s][v][i] + 1e-5) / global_cov_max[s]);
                 }
                 // TNF features (indices 2S..2S+135) - varies per view (substring augmentation)
-                for (int j = 0; j < 136; j++) {
-                    view_data[i][j + 2 * S] = tnf_views[v][i][j];
-                }
+                for (int j = 0; j < 136; j++) acc[i][j + 2 * S] = tnf_views[v][i][j];
             }
             view_tensors.push_back(view_data);
         }
+        log.info("Timer: view tensors " + std::to_string(secs_since(t_views)) + " s");
+        const auto t_dump = std::chrono::steady_clock::now();
 
         // Dump view 0 features for comparison with COMEBin
         {
@@ -1788,6 +1792,7 @@ int run_bin2(const Bin2Config& config) {
             fout.close();
             log.info("Dumped view 0 features to " + feature_file);
         }
+        log.info("Timer: view 0 TSV dump " + std::to_string(secs_since(t_dump)) + " s");
 
         // P0a: seed Torch before the encoder is constructed (Linear layers draw their initial weights here);
         // --legacy-encoder-init restores the old order (seed set later in the AmberTrainer constructor only)
@@ -2184,8 +2189,12 @@ int run_bin2(const Bin2Config& config) {
         dump_mismatch_inputs(contigs.size(), mm_term, tnf_features);
     }
 
+    // raw_edges, when given, receives the edges before the SCG and mismatch reweighting: the same graph the
+    // post-clustering confidence scorer builds from the same embeddings, so it can be reused there.
     auto build_knn_and_edges = [&](const std::vector<std::vector<float>>& run_emb,
-                                   std::vector<uint8_t>* mm_flags = nullptr)
+                                   std::vector<uint8_t>* mm_flags = nullptr,
+                                   std::vector<bin2::WeightedEdge>* raw_edges = nullptr,
+                                   const std::string& tag = "")
         -> std::vector<bin2::WeightedEdge> {
         // Build kNN
         bin2::KnnConfig knn_config;
@@ -2193,16 +2202,24 @@ int run_bin2(const Bin2Config& config) {
         knn_config.ef_search = 1000;
         knn_config.M = 16;
         knn_config.random_seed = config.random_seed;
+        auto t0 = std::chrono::steady_clock::now();
         bin2::HnswKnnIndex knn_index(knn_config);
         knn_index.build(run_emb);
+        const double t_build = secs_since(t0);
+        t0 = std::chrono::steady_clock::now();
         auto run_neighbors = knn_index.query_all();
+        const double t_query = secs_since(t0);
 
         // Compute edges
+        t0 = std::chrono::steady_clock::now();
         bin2::GraphConfig graph_config;
         graph_config.bandwidth = config.bandwidth;
         graph_config.partgraph_ratio = config.partgraph_ratio;
         bin2::DamageAwareEdgeWeighter weighter(graph_config);
         auto run_edges = weighter.compute_edges(run_neighbors, config.partgraph_ratio);
+        if (raw_edges) *raw_edges = run_edges;
+        std::cerr << ("[timer] " + tag + " hnsw_build_s=" + std::to_string(t_build) + " hnsw_query_s=" +
+                      std::to_string(t_query) + " edges_s=" + std::to_string(secs_since(t0)) + "\n");
 
         // SCG complement edge bonus
         if (!scg_lookup.empty()) {
@@ -2233,11 +2250,12 @@ int run_bin2(const Bin2Config& config) {
         return run_edges;
     };
 
-    // Helper 2: Run Leiden clustering on pre-built edges (NOT THREAD-SAFE due to igraph)
-    // Must be called sequentially.
+    // Helper 2: Run Leiden clustering on pre-built edges. Each call owns its igraph objects (igraph is built
+    // thread-safe), so concurrent calls are independent; restart_workers runs seed-sweep candidates concurrently.
     auto run_leiden_on_edges = [&](const std::vector<bin2::WeightedEdge>& run_edges,
                                    const std::vector<std::vector<float>>& run_emb,
-                                   const std::string& run_label) -> std::vector<int> {
+                                   const std::string& run_label, int restart_workers) -> std::vector<int> {
+        const auto t_leiden = std::chrono::steady_clock::now();
         // Build backend and cluster
         std::unique_ptr<bin2::ILeidenBackend> run_backend;
         bin2::QualityLeidenBackend* run_qb = nullptr;
@@ -2253,6 +2271,7 @@ int run_bin2(const Bin2Config& config) {
             qcfg.phase4e_entry_contamination = config.phase4e_entry_contamination;
             qcfg.phase4e_sigma_threshold     = config.phase4e_sigma_threshold;
             qcfg.skip_phase2         = true;
+            qcfg.restart_workers     = restart_workers;
             qb->set_quality_config(qcfg);
             run_qb = qb.get();
             run_backend = std::move(qb);
@@ -2264,13 +2283,17 @@ int run_bin2(const Bin2Config& config) {
         std::vector<int> run_labels = run_result.labels;
         std::string tag = run_label.substr(run_label.size() - 3, 1);  // "Leiden run k/R" -> k
         dump_labels("s1_restart_run" + tag, contigs, run_labels);
+        const double t_cluster = secs_since(t_leiden);
 
         // Phase 4 decontamination per run
+        const auto t_decon = std::chrono::steady_clock::now();
         if (run_qb && bin2_checkm_est.has_marker_sets()) {
             run_qb->set_embeddings(&run_emb);
             run_qb->decontaminate(run_labels, leiden_config, 0.0f);
         }
         dump_labels("s2_decontam_run" + tag, contigs, run_labels);
+        std::cerr << ("[timer] " + run_label + " leiden_s=" + std::to_string(t_cluster) + " decontam_s=" +
+                      std::to_string(secs_since(t_decon)) + "\n");
 
         log.info(run_label + ": " + std::to_string(run_result.num_clusters) + " clusters (modularity=" +
                  std::to_string(run_result.modularity) + ")");
@@ -2328,6 +2351,7 @@ int run_bin2(const Bin2Config& config) {
     // Per-encoder partition consensus: each encoder run produces its own
     // kNN → edges → Leiden → Phase4 labels. When R>1, merge via co-binning vote.
     std::vector<int> labels;
+    std::vector<bin2::WeightedEdge> conf_edges;  // filled from Phase 2 when R > 1, else rebuilt below
 
     if (config.n_encoder_restarts > 1) {
         const int R = config.n_encoder_restarts;
@@ -2397,18 +2421,24 @@ int run_bin2(const Bin2Config& config) {
         // Phase 2: Run R Leiden pipelines in PARALLEL
         // Run R pipelines in parallel with nested OMP disabled per thread for determinism.
         // Each thread runs its own Leiden with full thread budget; no nested parallelism.
-        log.info("Phase 2: Running " + std::to_string(R) + " Leiden pipelines (parallel, deterministic)");
+        // The thread budget is shared: each pipeline runs its seed-sweep candidates on threads / R workers.
+        const int restart_workers = std::max(1, config.threads / R);
+        log.info("Phase 2: Running " + std::to_string(R) + " Leiden pipelines (parallel, deterministic, " +
+                 std::to_string(restart_workers) + " restart workers each)");
+        const auto t_phase2 = std::chrono::steady_clock::now();
         std::vector<std::vector<int>> all_partitions(R);
+        std::vector<std::vector<bin2::WeightedEdge>> raw_edges(R);
         omp_set_max_active_levels(1);
         #pragma omp parallel for num_threads(R) schedule(static)
         for (int run = 0; run < R; ++run) {
+            const std::string run_label = "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R);
             std::vector<uint8_t> mm_flags;
-            auto edges = build_knn_and_edges(all_embeddings[run], &mm_flags);
+            auto edges = build_knn_and_edges(all_embeddings[run], &mm_flags, &raw_edges[run], run_label);
             dump_run_graph(run, all_embeddings[run], edges);
             if (config.edge_mismatch_penalty) dump_run_flags(run, mm_flags);
-            all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run],
-                "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R));
+            all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run], run_label, restart_workers);
         }
+        log.info("Timer: Phase 2 " + std::to_string(secs_since(t_phase2)) + " s");
 
         // Log partition sizes
         for (int run = 0; run < R; ++run) {
@@ -2418,12 +2448,15 @@ int run_bin2(const Bin2Config& config) {
 
         // Phase 3: Leiden consensus on co-binning affinity graph
         log.info("Phase 3: Leiden consensus (threshold=" + std::to_string(config.consensus_threshold) + ")");
+        const auto t_phase3 = std::chrono::steady_clock::now();
         labels = bin2::partition_consensus(all_partitions, N, config.consensus_threshold, config.resolution);
         dump_labels("s3_consensus", contigs, labels);
         int n_consensus = *std::max_element(labels.begin(), labels.end()) + 1;
         log.info("  Consensus: " + std::to_string(n_consensus) + " clusters");
+        log.info("Timer: Phase 3 " + std::to_string(secs_since(t_phase3)) + " s");
 
         // Track best embeddings by SCG score for downstream use
+        const auto t_select = std::chrono::steady_clock::now();
         float best_scg_score = -1e30f;
         int best_run_idx = 0;
         for (int run = 0; run < R; ++run) {
@@ -2446,8 +2479,10 @@ int run_bin2(const Bin2Config& config) {
             }
         }
         embeddings = std::move(all_embeddings[best_run_idx]);
+        conf_edges = std::move(raw_edges[best_run_idx]);
         log.info("Using embeddings from run " + std::to_string(best_run_idx + 1) +
                  " (SCG=" + std::to_string(best_scg_score) + ")");
+        log.info("Timer: embedding-run selection " + std::to_string(secs_since(t_select)) + " s");
     } else {
         // Single encoder run (R=1): original flow, no consensus needed.
         // Build kNN
@@ -2550,25 +2585,32 @@ int run_bin2(const Bin2Config& config) {
     }
     log.info("Found " + std::to_string(clusters.size()) + " clusters");
 
-    // Post-processing confidence scoring: rebuild edges from final embeddings for scoring.
-    bin2::KnnConfig conf_knn_cfg;
-    conf_knn_cfg.k = config.k;
-    conf_knn_cfg.ef_search = 1000;
-    conf_knn_cfg.M = 16;
-    conf_knn_cfg.random_seed = config.random_seed;
-    bin2::HnswKnnIndex conf_knn_index(conf_knn_cfg);
-    conf_knn_index.build(embeddings);
-    auto conf_neighbors = conf_knn_index.query_all();
-    bin2::GraphConfig conf_graph_cfg;
-    conf_graph_cfg.bandwidth = config.bandwidth;
-    conf_graph_cfg.partgraph_ratio = config.partgraph_ratio;
-    bin2::DamageAwareEdgeWeighter conf_weighter(conf_graph_cfg);
-    auto conf_edges = conf_weighter.compute_edges(conf_neighbors, config.partgraph_ratio);
+    // Post-processing confidence scoring on the unreweighted kNN graph of the final embeddings. With R > 1 that
+    // graph was already built in Phase 2 (same embeddings, kNN and edge settings); otherwise build it here.
+    const auto t_conf = std::chrono::steady_clock::now();
+    const bool conf_reused = !conf_edges.empty();
+    if (!conf_reused) {
+        bin2::KnnConfig conf_knn_cfg;
+        conf_knn_cfg.k = config.k;
+        conf_knn_cfg.ef_search = 1000;
+        conf_knn_cfg.M = 16;
+        conf_knn_cfg.random_seed = config.random_seed;
+        bin2::HnswKnnIndex conf_knn_index(conf_knn_cfg);
+        conf_knn_index.build(embeddings);
+        auto conf_neighbors = conf_knn_index.query_all();
+        bin2::GraphConfig conf_graph_cfg;
+        conf_graph_cfg.bandwidth = config.bandwidth;
+        conf_graph_cfg.partgraph_ratio = config.partgraph_ratio;
+        bin2::DamageAwareEdgeWeighter conf_weighter(conf_graph_cfg);
+        conf_edges = conf_weighter.compute_edges(conf_neighbors, config.partgraph_ratio);
+    }
 
     bin2::BinConfidenceScorer confidence_scorer;
     auto bin_conf = confidence_scorer.score(labels, embeddings, damage_profiles,
                                             scg_lookup, conf_edges);
     log.info("Bin confidence scoring done");
+    log.info(std::string("Timer: confidence (graph ") + (conf_reused ? "reused" : "rebuilt") + ") " +
+             std::to_string(secs_since(t_conf)) + " s");
 
     // Per-bin damage summary: pool raw counts, re-fit damage model, classify
     if (!damage_profiles.empty()) {

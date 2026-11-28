@@ -10,6 +10,9 @@
 #include <cmath>
 #include <deque>
 #include <thread>
+#include <atomic>
+#include <chrono>
+#include <exception>
 #include <unordered_set>
 #include <omp.h>
 #include <Eigen/Dense>
@@ -570,16 +573,30 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
     bool phase2_already_done = false;
 
     if (do_restarts && qconfig_.skip_phase2) {
-        // Seed sweep: Stage 1 runs 1 seed, Stage 2 allocates remaining budget.
-        // Consensus is built from all seeds on the best-score partition.
+        // Seed sweep over N seeds, then a modal-initialised consensus Leiden from all N partitions.
         const int N     = qconfig_.n_leiden_restarts;
+        const auto t_sweep = std::chrono::steady_clock::now();
+        auto secs = [](std::chrono::steady_clock::time_point t0) {
+            return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        };
 
         const std::vector<float> res_grid = {effective_config.resolution};
 
-        int seed_counter = 0;
-        auto next_seed = [&]() { return spread_seed(effective_config.random_seed, seed_counter++); };
+        auto run_indexed = [&](int n, auto&& body) {
+            const int w = std::max(1, std::min(qconfig_.restart_workers, n));
+            if (w == 1) { for (int i = 0; i < n; ++i) body(i); return; }
+            std::atomic<int> next{0};
+            std::vector<std::exception_ptr> errs(w);
+            std::vector<std::thread> pool;
+            for (int t = 0; t < w; ++t)
+                pool.emplace_back([&, t] {
+                    try { for (int i; (i = next++) < n;) body(i); }
+                    catch (...) { errs[t] = std::current_exception(); }
+                });
+            for (auto& th : pool) th.join();
+            for (auto& e : errs) if (e) std::rethrow_exception(e);
+        };
 
-        // UCB1 arms — one per resolution
         struct ResArm {
             float res;
             std::vector<float> scores;
@@ -587,41 +604,22 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
             float mean() const {
                 float s = 0; for (float x : scores) s += x; return s / scores.size();
             }
-            // UCB1: mean + sqrt(2 ln(T) / n)
-            float ucb(int total) const {
-                int n = static_cast<int>(scores.size());
-                if (n == 0) return 1e30f;
-                return mean() + std::sqrt(2.0f * std::log(static_cast<float>(total)) / n);
-            }
         };
         std::vector<ResArm> arms;
         for (float r : res_grid) arms.push_back({r, {}, {}});
 
-        // Stage 1: one seed per arm (initialise UCB estimate)
-        for (auto& arm : arms) {
-            auto c = evaluate_candidate(edges, n_nodes, effective_config,
-                                        qconfig_.original_bandwidth, arm.res, next_seed(), false);
-            arm.scores.push_back(c.score_p1);
-            arm.partitions.push_back(c.p1_result.labels);
-        }
-
-        // Stage 2: allocate remaining budget to the single arm
-        const int N_stage2 = std::max(0, N - 1);
-        int total_pulls = 1;
-        for (int i = 0; i < N_stage2; ++i) {
-            int best_arm = 0;
-            float best_ucb = -1e30f;
-            for (int a = 0; a < (int)arms.size(); ++a) {
-                float u = arms[a].ucb(total_pulls);
-                if (u > best_ucb) { best_ucb = u; best_arm = a; }
-            }
-            auto& arm = arms[best_arm];
-            auto c = evaluate_candidate(edges, n_nodes, effective_config,
-                                        qconfig_.original_bandwidth, arm.res, next_seed(), false);
-            arm.scores.push_back(c.score_p1);
-            arm.partitions.push_back(c.p1_result.labels);
-            ++total_pulls;
-        }
+        // One resolution arm: candidate i uses seed spread_seed(base, i) and is independent of the others,
+        // so candidates run on a worker pool and are stored by index; every reduction below reads them in
+        // seed order, exactly as the former sequential sweep did.
+        auto& arm = arms[0];
+        arm.scores.resize(N);
+        arm.partitions.resize(N);
+        run_indexed(N, [&](int i) {
+            auto c = evaluate_candidate(edges, n_nodes, effective_config, qconfig_.original_bandwidth, arm.res,
+                                        spread_seed(effective_config.random_seed, i), false);
+            arm.scores[i] = c.score_p1;
+            arm.partitions[i] = std::move(c.p1_result.labels);
+        });
 
         // Select best arm by mean score; build best single-partition snapshot
         int best_arm_idx = 0;
@@ -648,7 +646,9 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
 
         std::cerr << "[QualityLeiden-MT] Seed sweep done: res=" << best_arm_ref.res
                   << " clusters=" << best.p1_result.num_clusters
-                  << " score=" << best.score_p1 << "\n";
+                  << " score=" << best.score_p1 << " workers=" << qconfig_.restart_workers
+                  << " time_s=" << secs(t_sweep) << "\n";
+        const auto t_modal = std::chrono::steady_clock::now();
 
         // Consensus Leiden: modal partition as initial_membership on ORIGINAL edges.
         // Each node is assigned to its most-frequent cluster across N partitions.
@@ -694,22 +694,27 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
         LeidenConfig consensus_cfg = sweep_cfg;  // carries best_res
         consensus_cfg.use_initial_membership = true;
         consensus_cfg.initial_membership = modal_labels;
-        for (int s = 0; s < 3; ++s) {
-            consensus_cfg.random_seed = spread_seed(effective_config.random_seed, 2000 + s);
-            CandidateSnapshot c;
-            c.resolution = consensus_cfg.resolution;
+        std::vector<CandidateSnapshot> modal_runs(3);
+        run_indexed(3, [&](int s) {
+            LeidenConfig cfg = consensus_cfg;
+            cfg.random_seed = spread_seed(effective_config.random_seed, 2000 + s);
+            CandidateSnapshot& c = modal_runs[s];
+            c.resolution = cfg.resolution;
             c.bandwidth  = qconfig_.original_bandwidth;
-            c.seed       = consensus_cfg.random_seed;
+            c.seed       = cfg.random_seed;
 #ifdef USE_LIBLEIDENALG
             LibLeidenalgBackend cl;
-            cl.set_seed(consensus_cfg.random_seed);
-            c.p1_result = cl.cluster(edges, n_nodes, consensus_cfg);
+            cl.set_seed(cfg.random_seed);
+            c.p1_result = cl.cluster(edges, n_nodes, cfg);
 #else
             LeidenBackend cl;
-            cl.set_seed(consensus_cfg.random_seed);
-            c.p1_result = cl.cluster(edges, n_nodes, consensus_cfg);
+            cl.set_seed(cfg.random_seed);
+            c.p1_result = cl.cluster(edges, n_nodes, cfg);
 #endif
             c.score_p1 = scg_score_labels(c.p1_result.labels, c.p1_result.num_clusters);
+        });
+        for (int s = 0; s < 3; ++s) {
+            CandidateSnapshot& c = modal_runs[s];
             std::cerr << "  [consensus s=" << s << "] clusters=" << c.p1_result.num_clusters
                       << " score=" << c.score_p1;
             if (c.score_p1 > best.score_p1) {
@@ -722,7 +727,7 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
         labels        = std::move(best.p1_result.labels);
         n_communities = best.p1_result.num_clusters;
         std::cerr << "[QualityLeiden-MT] Final partition: " << n_communities
-                  << " clusters, score=" << best.score_p1 << "\n";
+                  << " clusters, score=" << best.score_p1 << " modal_time_s=" << secs(t_modal) << "\n";
 
     } else {
 #ifdef USE_LIBLEIDENALG
