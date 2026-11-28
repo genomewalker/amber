@@ -58,6 +58,8 @@ int cmd_bin(int argc, char** argv) {
                       << "  --legacy-encode-scaler Pre-fix inference scaling (view-0 maxima, epsilon inside sqrt)\n"
                       << "  --edge-mismatch-penalty Down-weight clustering edges whose endpoints differ in terminal damage\n"
                       << "                         or TNF (fixed rule, z > 3 per term -> weight x exp(-3); experimental)\n"
+                      << "  --logcov-weight W      Append W x per-sample robust log-coverage z / sqrt(S) to the clustering\n"
+                      << "                         embedding (>= 2 BAMs; default 0 = off; experimental)\n"
                       << "  --no-l2norm            Disable L2 normalization of embeddings\n\n"
                       << "Encoder:\n"
                       << "  --hidden-dim N         Encoder hidden layer size (default: 2048)\n"
@@ -204,6 +206,9 @@ int cmd_bin(int argc, char** argv) {
         }
         else if (arg == "--edge-mismatch-penalty") {
             config.edge_mismatch_penalty = true;
+        }
+        else if (arg == "--logcov-weight" && i + 1 < argc) {
+            config.logcov_weight = std::stof(argv[++i]);
         }
         else if (arg == "--no-l2norm") {
             config.l2_normalize = false;

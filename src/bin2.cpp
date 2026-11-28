@@ -1510,6 +1510,51 @@ int run_bin2(const Bin2Config& config) {
                  std::to_string(kSampleFeatDim) + " dims (weight 1/sqrt(S)); wrote damage_per_sample.tsv");
     }
 
+    // --logcov-weight: per sample, x = ln((n + 0.5) / L) from the damage-pass read count n, robust z over all contigs
+    // ((x - median) / (1.4826 MAD)), damped by n / (n + 10), scaled by W / sqrt(S). Appended after the L2-normalised
+    // clustering embedding, which is then renormalised. Off by default; needs per-sample counts (co-assembly).
+    std::vector<std::vector<float>> logcov_feats;  // [contig][S]
+    if (config.logcov_weight > 0.0f) {
+        if (multi && !sample_dmg_stats.empty()) {
+            const size_t n = contigs.size();
+            const double w = config.logcov_weight / std::sqrt(static_cast<double>(S));
+            auto median = [](std::vector<double> v) {
+                std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+                return v[v.size() / 2];
+            };
+            logcov_feats.assign(n, std::vector<float>(S));
+            for (int s = 0; s < S; s++) {
+                std::vector<double> x(n), dev(n);
+                for (size_t i = 0; i < n; i++)
+                    x[i] = std::log((sample_dmg_stats[i][s].n_reads + 0.5) /
+                                    std::max<double>(1.0, contigs[i].second.length()));
+                const double m = median(x);
+                for (size_t i = 0; i < n; i++) dev[i] = std::abs(x[i] - m);
+                const double sd = std::max(1.4826 * median(dev), 1e-9);
+                for (size_t i = 0; i < n; i++) {
+                    const double c = sample_dmg_stats[i][s].n_reads;
+                    logcov_feats[i][s] = static_cast<float>(w * (x[i] - m) / sd * c / (c + 10.0));
+                }
+            }
+            log.info("Log-coverage block: " + std::to_string(S) + " dims, weight " +
+                     std::to_string(config.logcov_weight) + " / sqrt(S)");
+        } else {
+            log.info("--logcov-weight ignored: needs >= 2 BAMs (per-sample counts)");
+        }
+    }
+    auto append_logcov = [&](std::vector<std::vector<float>>& embs) {
+        if (logcov_feats.empty()) return;
+        for (size_t i = 0; i < embs.size(); i++) {
+            embs[i].insert(embs[i].end(), logcov_feats[i].begin(), logcov_feats[i].end());
+            if (!config.l2_normalize) continue;
+            float norm = 0.0f;
+            for (float v : embs[i]) norm += v * v;
+            norm = std::sqrt(norm);
+            if (norm > 1e-10f)
+                for (float& v : embs[i]) v /= norm;
+        }
+    };
+
     // Early SCG marker scan — provides marker_hits_by_contig for InfoNCE training.
     // Moved before the training block so contig-marker pairs are available for
     // SCG hard negative mining. Runs once; original post-training location is guarded.
@@ -1922,6 +1967,7 @@ int run_bin2(const Bin2Config& config) {
             }
         }
     }
+    append_logcov(embeddings);
 
     // Load or auto-generate seed markers (marker_hits_by_contig pre-populated by early scan above)
     std::unordered_set<std::string> seed_set;
@@ -2276,6 +2322,7 @@ int run_bin2(const Bin2Config& config) {
                     for (float& v : emb) v /= norm;
             }
         }
+        append_logcov(embs);
     };
 
     // Per-encoder partition consensus: each encoder run produces its own
