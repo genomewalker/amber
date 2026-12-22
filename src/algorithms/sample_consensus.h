@@ -31,7 +31,7 @@ struct Options {
   uint64_t mixed_depth = 5;
   std::optional<double> max_discordance;
   std::optional<uint64_t> min_shared;
-  std::set<std::string> replicate_samples{"S17", "S13", "S16"};
+  std::set<std::string> replicate_samples;
   int threads=1;
   bool contig_parallel=true;
   bool joint_genotype=false, independent_damage=false, terminal_recovery=false;

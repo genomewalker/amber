@@ -661,6 +661,8 @@ workflow(const std::vector<std::string> &args,
     throw std::runtime_error(
         "--replicate-report requires --replicate-min-shared and "
         "--replicate-max-discordance");
+  if (sample_options.report && !replicate_samples_explicit)
+    throw std::runtime_error("--replicate-report requires --replicate-samples");
   if (!sample_options.report &&
       (sample_options.min_shared || sample_options.max_discordance ||
        replicate_samples_explicit))
