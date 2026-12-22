@@ -5,21 +5,26 @@
 
 namespace amber {
 
-extern int run_deconvolver(int argc, char** argv);
+extern int run_deconvolver(int argc, char **argv);
 
-int cmd_deconvolve(int argc, char** argv) {
-    CLICommand cmd = make_deconvolve_command();
+int cmd_deconvolve(int argc, char **argv) {
+  CLICommand cmd = make_deconvolve_command();
 
-    if (cmd.has_help_flag(argc, argv)) {
-        cmd.print_help();
-        return 0;
-    }
+  if (cmd.has_help_flag(argc, argv)) {
+    cmd.print_help();
+    return 0;
+  }
 
-    if (!cmd.validate_required(argc, argv)) {
-        return 1;
-    }
+  if (cmd.has_flag(argc, argv, "--bam-list")) {
+    for (auto &option : cmd.options)
+      if (option.name == "--bam")
+        option.required = false;
+  }
+  if (!cmd.validate_required(argc, argv)) {
+    return 1;
+  }
 
-    return run_deconvolver(argc, argv);
+  return run_deconvolver(argc, argv);
 }
 
-}  // namespace amber
+} // namespace amber

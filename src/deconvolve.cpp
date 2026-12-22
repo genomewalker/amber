@@ -6,6 +6,7 @@
 #include "algorithms/strain_deconvolution.h"
 #include "algorithms/sequence_utils.h"
 #include "util/logger.h"
+#include "algorithms/assignment_inputs.h"
 #include <amber/config.hpp>
 #include <iostream>
 #include <fstream>
@@ -156,7 +157,7 @@ static void write_model_summary(const std::string &filename, const DamageAnalysi
     }
 }
 
-int run_deconvolver(int argc, char** argv) {
+static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request* profile_request=nullptr) {
     DeconvolveConfig config;
 
     // Parse arguments
@@ -271,6 +272,8 @@ int run_deconvolver(int argc, char** argv) {
             config.loo_prior_fallback = true;
         } else if (arg == "--report-loglik") {
             config.report_loglik = true;
+        } else {
+            throw std::runtime_error("unknown option or missing value: " + arg);
         }
     }
 
@@ -278,6 +281,10 @@ int run_deconvolver(int argc, char** argv) {
     if (config.contigs_file.empty() || config.bam_file.empty()) {
         std::cerr << "Error: --contigs and --bam are required\n";
         return 1;
+    }
+
+    if((config.consensus_min_depth>0||config.consensus_channel_all)&&config.leave_one_site_out&&(!config.use_full_likelihood||config.use_identity_model)) {
+        std::cerr<<"Error: final channel site exclusion requires full likelihood and identity model disabled\n";return 1;
     }
 
     // Without an index every contig query returns nothing and all reads go unclassified: refuse to run.
@@ -344,7 +351,29 @@ int run_deconvolver(int argc, char** argv) {
     dc_config.refine_fit = config.fix_damage_fit;
     dc_config.pair_ends = config.pair_ends;
 
-    if (!compute_damage_analysis(config.bam_file, analysis, err, dc_config, &contig_filter)) {
+    if(profile_request) {
+        profiles::Context context=profile_request->context;
+        if(context.reference_sha!=sha256_file(config.contigs_file)||context.pool_sha!=sha256_file(config.bam_file))
+            throw std::runtime_error("profile reference or filtered pool changed before fitting");
+        context.filters["min_mapq"]=std::to_string(config.min_mapq);context.filters["min_baseq"]=std::to_string(config.min_baseq);
+        context.filters["min_length"]=std::to_string(config.min_length);context.filters["damage_positions"]=std::to_string(config.damage_positions);
+        context.filters["pair_ends"]=std::to_string(config.pair_ends);context.filters["refine_fit"]=std::to_string(config.fix_damage_fit);context.filters["library_type"]=config.library_type;
+        const bool loaded=!profile_request->input.empty();
+        if((loaded||profile_request->write)&&!config.fixed_damage)throw std::runtime_error("bound/written library profiles require explicit --fixed-damage");
+        if(profile_request->shared_model) {
+            analysis=*profile_request->shared_model;
+        } else if(loaded) {
+            analysis=profiles::load(profile_request->input,profile_request->expected_sha,context);
+            log.info("Loaded library damage profile: "+profile_request->expected_sha);
+        } else {
+            std::map<std::string,const std::string*> refs;for(const auto& contig:contigs)refs.emplace(contig.id,&contig.sequence);
+            profiles::validate_md(config.bam_file,refs,config.use_identity_model);
+            if(!compute_damage_analysis(config.bam_file,analysis,err,dc_config,&contig_filter))throw std::runtime_error("damage estimation failed: "+err);
+        }
+        if(profile_request->write)profiles::write(std::filesystem::path(config.output_dir)/"library_damage_profile.tsv",context,analysis);
+        std::ofstream origin(std::filesystem::path(config.output_dir)/"model_origin.tsv");origin.exceptions(std::ios::badbit|std::ios::failbit);
+        origin<<"origin\t"<<(profile_request->shared_model?"shared_primary:conditional_on_shared_estimation":loaded?"loaded:"+profile_request->expected_sha:"estimated")<<"\nlibrary\t"<<context.library<<"\nsample\t"<<context.sample<<"\nfiltered_pool_sha256\t"<<context.pool_sha<<'\n';origin.close();
+    } else if (!compute_damage_analysis(config.bam_file, analysis, err, dc_config, &contig_filter)) {
         log.error("Failed to compute damage profile: " + err);
         return 1;
     }
@@ -472,37 +501,66 @@ int run_deconvolver(int argc, char** argv) {
                  std::to_string(modern_qnames.size()) + " names, ancient (p_ancient >= " +
                  std::to_string(config.ancient_bam_threshold) + ") " + std::to_string(ancient_qnames.size()) + " names");
 
-        samFile* in_sf  = sam_open(config.bam_file.c_str(), "r");
-        bam_hdr_t* in_hdr = sam_hdr_read(in_sf);
-        samFile* mod_sf = sam_open((config.output_dir + "/modern_reads.bam").c_str(), "wb");
-        samFile* anc_sf = config.write_read_pools ? sam_open((config.output_dir + "/ancient_reads.bam").c_str(), "wb") : nullptr;
-        if (sam_hdr_write(mod_sf, in_hdr) < 0 || (anc_sf && sam_hdr_write(anc_sf, in_hdr) < 0)) {
-            std::cerr << "Error: cannot write read pool BAMs in " << config.output_dir << "\n";
-            return 1;
+        samFile *in_sf = sam_open(config.bam_file.c_str(), "r");
+        if (!in_sf) {
+          std::cerr << "Error: cannot open read pool input\n";
+          return 1;
         }
-        bam1_t* b2 = bam_init1();
+        bam_hdr_t *in_hdr = sam_hdr_read(in_sf);
+        if (!in_hdr) {
+          sam_close(in_sf);
+          std::cerr << "Error: cannot read pool header\n";
+          return 1;
+        }
+        samFile *mod_sf =
+            sam_open((config.output_dir + "/modern_reads.bam").c_str(), "wb");
+        samFile *anc_sf =
+            config.write_read_pools
+                ? sam_open((config.output_dir + "/ancient_reads.bam").c_str(),
+                           "wb")
+                : nullptr;
+        if (!mod_sf || (config.write_read_pools && !anc_sf)) {
+          std::cerr << "Error: cannot open read pool output\n";
+          return 1;
+        }
+        if (sam_hdr_write(mod_sf, in_hdr) < 0 ||
+            (anc_sf && sam_hdr_write(anc_sf, in_hdr) < 0)) {
+          std::cerr << "Error: cannot write read pool BAMs in "
+                    << config.output_dir << "\n";
+          return 1;
+        }
+        bam1_t *b2 = bam_init1();
         size_t n_mod = 0, n_anc = 0;
-        while (sam_read1(in_sf, in_hdr, b2) >= 0) {
-            const std::string qn(bam_get_qname(b2));
-            if (modern_qnames.count(qn)) {
-                if(sam_write1(mod_sf,in_hdr,b2)<0) {
-                    std::cerr<<"Error: cannot write modern read pool\n";return 1;
-                }
-                n_mod++;
-            } else if (anc_sf && ancient_qnames.count(qn)) {
-                if(sam_write1(anc_sf,in_hdr,b2)<0) {
-                    std::cerr<<"Error: cannot write ancient read pool\n";return 1;
-                }
-                n_anc++;
+        int pool_read_status;
+        while ((pool_read_status = sam_read1(in_sf, in_hdr, b2)) >= 0) {
+          const std::string qn(bam_get_qname(b2));
+          if (modern_qnames.count(qn)) {
+            if (sam_write1(mod_sf, in_hdr, b2) < 0) {
+              std::cerr << "Error: cannot write modern read pool\n";
+              return 1;
             }
+            n_mod++;
+          } else if (anc_sf && ancient_qnames.count(qn)) {
+            if (sam_write1(anc_sf, in_hdr, b2) < 0) {
+              std::cerr << "Error: cannot write ancient read pool\n";
+              return 1;
+            }
+            n_anc++;
+          }
         }
         bam_destroy1(b2);
         bam_hdr_destroy(in_hdr);
-        sam_close(in_sf);
-        sam_close(mod_sf);
-        if (anc_sf) sam_close(anc_sf);
+        const int input_close = sam_close(in_sf),
+                  modern_close = sam_close(mod_sf);
+        const int ancient_close = anc_sf ? sam_close(anc_sf) : 0;
+        if (pool_read_status < -1 || input_close < 0 || modern_close < 0 ||
+            ancient_close < 0) {
+          std::cerr << "Error: cannot finish read pool BAM I/O\n";
+          return 1;
+        }
         log.metric("Modern pool records written", (int)n_mod);
-        if (config.write_read_pools) log.metric("Ancient pool records written", (int)n_anc);
+        if (config.write_read_pools)
+          log.metric("Ancient pool records written", (int)n_anc);
     }
 
     // Write results
@@ -820,4 +878,142 @@ int run_deconvolver(int argc, char** argv) {
     return 0;
 }
 
-}  // namespace amber
+int run_deconvolver(int argc, char **argv) {
+  try {
+    std::vector<std::string> args;
+    bool assignment_mode = false;
+    for (int i = 1; i < argc; ++i) {
+      args.emplace_back(argv[i]);
+      const auto &a = args.back();
+      assignment_mode |=
+          a == "--bam-list" || a == "--min-zp" || a == "--zp-ladder" ||
+          a == "--library-id" || a == "--sample-id" || a == "--mixed-mask" ||
+          a == "--replicate-report" || a == "--replicate-min-shared" ||
+          a == "--replicate-max-discordance" || a == "--replicate-samples" || a=="--damage-profile" || a=="--damage-profile-sha256" || a=="--write-damage-profile" || a=="--split-halves";
+    }
+    const std::set<std::string> known = {"--write-damage-profile","--replicate-report",
+                                         "--ancient-bam-threshold",
+                                         "--auto-estimate",
+                                         "--bam",
+                                         "--bam-list",
+                                         "--consensus-channel",
+                                         "--consensus-mask-ends",
+                                         "--consensus-min-depth",
+                                         "--consensus-min-post",
+                                         "--contigs",
+                                         "--damage-positions",
+                                         "--divergence",
+                                         "--em-iterations",
+                                         "--em-unweighted",
+                                         "--fix-classifier-strand",
+                                         "--fix-damage-fit",
+                                         "--fix-damage-refit",
+                                         "--fixed-damage",
+                                         "--identity-weight",
+                                         "--leave-one-site-out",
+                                         "--length-weight",
+                                         "--library-id",
+                                         "--library-type",
+                                         "--loo-prior-fallback",
+                                         "--min-ancient-depth",
+                                         "--min-baseq",
+                                         "--min-length",
+                                         "--min-mapq",
+                                         "--min-modern-depth",
+                                         "--min-zp", "--split-halves", "--damage-profile", "--damage-profile-sha256",
+                                         "--mixed-mask",
+                                         "--replicate-max-discordance",
+                                         "--replicate-min-shared",
+                                         "--replicate-samples",
+                                         "--mode-identity-ancient",
+                                         "--mode-identity-modern",
+                                         "--mode-length-ancient",
+                                         "--mode-length-modern",
+                                         "--modern-bam-threshold",
+                                         "--no-full-likelihood",
+                                         "--no-harmonize",
+                                         "--no-length-model",
+                                         "--no-polish",
+                                         "--output",
+                                         "--pair-ends",
+                                         "--pair-molecule",
+                                         "--prior",
+                                         "--report-loglik",
+                                         "--sample-id",
+                                         "--shared-background",
+                                         "--std-identity-ancient",
+                                         "--std-identity-modern",
+                                         "--std-length-ancient",
+                                         "--std-length-modern",
+                                         "--strict-channels",
+                                         "--threads",
+                                         "--use-identity-model",
+                                         "--verbose",
+                                         "--write-consensus-table",
+                                         "--write-modern-bam",
+                                         "--write-position-stats",
+                                         "--write-read-pools",
+                                         "--zp-ladder",
+                                         "-v"};
+    const std::set<std::string> takes_value = {"--ancient-bam-threshold",
+                                               "--bam",
+                                               "--bam-list",
+                                               "--consensus-channel",
+                                               "--consensus-mask-ends",
+                                               "--consensus-min-depth",
+                                               "--contigs",
+                                               "--damage-positions",
+                                               "--divergence",
+                                               "--em-iterations",
+                                               "--identity-weight",
+                                               "--length-weight",
+                                               "--library-id",
+                                               "--library-type",
+                                               "--min-ancient-depth",
+                                               "--min-baseq",
+                                               "--min-length",
+                                               "--min-mapq",
+                                               "--min-modern-depth",
+                                               "--min-zp", "--split-halves", "--damage-profile", "--damage-profile-sha256",
+                                               "--mixed-mask",
+                                               "--replicate-max-discordance",
+                                               "--replicate-min-shared",
+                                               "--replicate-samples",
+                                               "--mode-identity-ancient",
+                                               "--mode-identity-modern",
+                                               "--mode-length-ancient",
+                                               "--mode-length-modern",
+                                               "--modern-bam-threshold",
+                                               "--output",
+                                               "--prior",
+                                               "--sample-id",
+                                               "--std-identity-ancient",
+                                               "--std-identity-modern",
+                                               "--std-length-ancient",
+                                               "--std-length-modern",
+                                               "--threads",
+                                               "--zp-ladder"};
+    for (size_t i = 0; i < args.size(); ++i) {
+      const auto &a = args[i];
+      if (!known.count(a))
+        throw std::runtime_error("unknown option: " + a);
+      if (takes_value.count(a)) {
+        if (++i >= args.size() || args[i].rfind("--", 0) == 0)
+          throw std::runtime_error("missing value: " + a);
+      }
+    }
+    auto legacy = [](std::vector<std::string> a,const profiles::Request* request=nullptr) {
+      a.insert(a.begin(), "deconvolve");
+      std::vector<char *> p;
+      for (auto &s : a)
+        p.push_back(s.data());
+      return run_deconvolver_legacy(p.size(), p.data(),request);
+    };
+    return assignment_mode ? assignment::workflow(args, legacy) : legacy(args);
+  } catch (const std::exception &e) {
+    std::cerr << "Error: " << e.what() << "\n";
+    return 1;
+  }
+}
+
+} // namespace amber

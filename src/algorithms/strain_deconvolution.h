@@ -106,6 +106,7 @@ struct DeconvolutionConfig {
     bool pair_ends = false;          // opt-in true molecule coordinates; implies pair_molecule internally
     bool loo_prior_fallback = false; // leave-one-site-out weight = prior when no other damage-model position remains
     bool report_loglik = false;      // stderr: per-contig log marginal likelihood and leave-one-site-out counts
+    bool capture_site_weight_trace = false; // validation-only final channel weights
     bool capture_classifier_trace = false; // in-memory validation only; no CLI/default output change
     bool validation_record_strand = false; // negative-control only, no CLI; requires capture trace
 
@@ -246,6 +247,8 @@ struct DeconvolutionResult {
     std::vector<HarmonizationSkip> harmonization_skipped;
     size_t consensus_masked_only=0;
     std::vector<ConsensusTableRow> consensus_table;
+    struct SiteWeight { int position; std::string name; double p_ancient; bool ancient,modern; };
+    std::vector<SiteWeight> site_weight_trace;
     std::vector<std::pair<std::string,double>> classifier_trace;
     std::vector<std::pair<std::string,std::array<double,7>>> molecule_trace; // validation only: La,Lm,length LLR,route,length,missing3,identity
     std::vector<std::array<double,6>> damage_refit_trace;
@@ -699,6 +702,8 @@ inline DeconvolutionResult deconvolve_contig(
     const DeconvolutionConfig& config = DeconvolutionConfig()) {
 
     DeconvolutionResult result;
+    if((config.consensus_min_depth>0||config.consensus_channel_all)&&config.leave_one_site_out&&(!config.use_full_likelihood||config.use_identity_model))
+        throw std::invalid_argument("final channel site exclusion requires full likelihood and identity model disabled");
     if(config.consensus_mask_ends>0&&!config.pair_ends)
         throw std::invalid_argument("--consensus-mask-ends requires explicit --pair-ends");
     if(config.write_consensus_table&&config.consensus_min_depth==0&&!config.consensus_channel_all)
@@ -2053,6 +2058,17 @@ inline DeconvolutionResult deconvolve_contig(
     }
 
     if(config.consensus_min_depth>0 || config.consensus_channel_all) {
+        // Remove exactly the classifier term supplied by this molecule at this
+        // locus. Overlaps were suppressed before classification, so one active
+        // observation removes one term for either mate of a pair.
+        auto final_channel_posterior=[&](const ReadData& rd,int pos) {
+            if(!config.leave_one_site_out||!term_valid(rd,pos))return rd.score.p_ancient;
+            double la,lm;pos_term(rd,pos,la,lm);
+            if(config.loo_prior_fallback&&rd.score.n_terms<=1)return rc_config.prior_ancient;
+            const double z=std::log(rc_config.prior_ancient)-std::log(1.0-rc_config.prior_ancient)
+                +(rd.score.log_lik_comb_ancient-la)-(rd.score.log_lik_comb_modern-lm);
+            return std::clamp(1.0/(1.0+std::exp(-z)),1e-6,1.0-1e-6);
+        };
         const int min_depth=config.consensus_min_depth>0?config.consensus_min_depth:3;
         // Final independent calls override every legacy fallback/polish/copy.
         // This opt-in is explicitly confidence-conditioned majority calling,
@@ -2071,7 +2087,9 @@ inline DeconvolutionResult deconvolve_contig(
             for(const auto* r:active) {
                 int offset=pos-r->start_pos;if(offset<0||offset>=static_cast<int>(r->observations.size()))continue;
                 const auto& o=r->observations[offset];
-                const double p=r->score.p_ancient;
+                const double p=final_channel_posterior(*r,pos);
+                if(config.capture_site_weight_trace&&o.obs_idx>=0&&o.qual>=config.min_baseq&&consensus_vote_allowed(*r,o))
+                    result.site_weight_trace.push_back({pos,bam_get_qname(r->read),p,p>=config.p_ancient_hard,p<=config.p_modern_hard});
                 if(config.write_consensus_table) {
                     int kind=o.obs_idx;
                     if(kind<0) {
