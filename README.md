@@ -118,6 +118,7 @@ AMBER filters pairs by this fraction, weights retained edges by embedding simila
 - Eigen3
 - OpenMP
 - HMMER3 (`hmmsearch` in PATH) and FragGeneScan, for marker detection in `amber bin` and `amber seeds`
+- OpenSSL, when building `amber bin`
 
 Clone [AMBER](https://github.com/genomewalker/amber) and enter the repository. Then create the base environment. Install PyTorch separately for binning as shown below.
 

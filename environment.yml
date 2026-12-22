@@ -13,6 +13,8 @@ dependencies:
   - eigen
   - zlib
   - hmmer             # provides hmmsearch for SCG marker detection
+  - fraggenescan      # predicts genes for SCG marker detection
+  - openssl           # needed when building amber bin
   - libgomp        # [linux]
   - llvm-openmp    # [osx]
   # For amber bin (CPU training — optional):
