@@ -97,14 +97,14 @@ struct CandidateSnapshot {
     int   seed = 0;
 
     ClusteringResult p1_result;         // output of libleidenalg Phase 1
-    float score_p1 = -1e30f;           // SCG score after Phase 1
+    double score_p1 = -1e30;           // SCG score after Phase 1
 
     bool             has_p2 = false;
     std::vector<int> labels_after_p2;
     int              num_clusters_after_p2 = 0;
-    float            score_p2 = -1e30f; // SCG score after Phase 2 (valid if has_p2)
+    double           score_p2 = -1e30;  // SCG score after Phase 2 (valid if has_p2)
 
-    float selection_score() const { return has_p2 ? score_p2 : score_p1; }
+    double selection_score() const { return has_p2 ? score_p2 : score_p1; }
 };
 
 // Quality-weighted Leiden backend
@@ -187,7 +187,7 @@ protected:
 
     // SCG quality score for an arbitrary label vector (builds CommQuality internally).
     // Falls back to 0.0 if no markers hit any node.
-    float scg_score_labels(const std::vector<int>& labels, int n_communities) const;
+    double scg_score_labels(const std::vector<int>& labels, int n_communities) const;
 
     // Run Phase 2 contamination splitting on a label vector.
     // Returns {updated_labels, updated_n_communities}.

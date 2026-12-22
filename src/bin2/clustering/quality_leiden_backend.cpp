@@ -27,7 +27,7 @@ static inline int spread_seed(int base, int counter) {
     return static_cast<int>(h & 0x7fffffffu);
 }
 
-float QualityLeidenBackend::scg_score_labels(
+double QualityLeidenBackend::scg_score_labels(
     const std::vector<int>& labels, int n_communities) const {
     if (!marker_index_ || marker_index_->num_marker_contigs() == 0) return 0.0f;
     // labels must be compacted: all values in [0, n_communities).
@@ -81,10 +81,10 @@ float QualityLeidenBackend::scg_score_labels(
         // clusters at the right resolution produces more HQ bins). The sum correctly
         // rewards having more viable clusters with good quality.
         // Divided by 1e4 to stay safely below the 1e2 * num_nhq step.
-        float soft = (total_comp - 5.0f * total_cont) / 1e4f;
+        double soft = (double(total_comp) - 5.0 * total_cont) / 1e4;
 
-        return 1e8f * num_strict_hq + 1e6f * num_hq + 5e5f * num_pre_hq
-             + 1e4f * num_mq + 1e2f * num_nhq + soft;
+        return 1e8 * num_strict_hq + 1e6 * num_hq + 5e5 * num_pre_hq
+             + 1e4 * num_mq + 1e2 * num_nhq + soft;
     }
 
     // --- Proxy path (fallback when CheckM estimator not available) ---
@@ -599,10 +599,10 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
 
         struct ResArm {
             float res;
-            std::vector<float> scores;
+            std::vector<double> scores;
             std::vector<std::vector<int>> partitions;
-            float mean() const {
-                float s = 0; for (float x : scores) s += x; return s / scores.size();
+            double mean() const {
+                double s = 0; for (double x : scores) s += x; return s / scores.size();
             }
         };
         std::vector<ResArm> arms;
