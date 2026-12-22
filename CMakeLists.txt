@@ -217,6 +217,9 @@ set(AMBER_CORE_SOURCES
     src/cli/cmd_seeds.cpp
     src/cli/cmd_resolve.cpp
     src/cli/cmd_damage.cpp
+    src/cli/cmd_reassign.cpp
+    src/reassign/em.cpp
+    src/reassign/bam.cpp
     src/seeds/seed_generator.cpp
     src/chimera.cpp
     src/algorithms/fractal_features.cpp

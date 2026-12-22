@@ -13,6 +13,7 @@ namespace amber {
     int cmd_deconvolve(int argc, char** argv);
     int cmd_seeds(int argc, char** argv);
     int cmd_resolve(int argc, char** argv);
+    int cmd_reassign(int argc, char** argv);
     int cmd_damage(int argc, char** argv);
 }
 
@@ -33,6 +34,7 @@ static void print_usage(const char* prog) {
     std::cerr << "  chimera          Detect chimeric contigs and misassemblies\n";
     std::cerr << "  deconvolve       Separate ancient and modern DNA populations (corrects damage)\n";
     std::cerr << "  seeds            Generate SCG marker seeds for binning\n";
+    std::cerr << "  reassign         Estimate fragment placement probabilities in an indexed BAM\n";
     std::cerr << "  damage           Compute per-bin aDNA damage statistics\n";
     std::cerr << "\n";
     std::cerr << "Options:\n";
@@ -74,6 +76,8 @@ int main(int argc, char** argv) {
         return amber::cmd_deconvolve(argc - 1, argv + 1);
     } else if (cmd == "seeds") {
         return amber::cmd_seeds(argc - 1, argv + 1);
+    } else if (cmd == "reassign") {
+        return amber::cmd_reassign(argc - 1, argv + 1);
     } else if (cmd == "damage") {
         return amber::cmd_damage(argc - 1, argv + 1);
     } else {

@@ -38,3 +38,14 @@ if(AMBER_USE_TORCH)
             ${CMAKE_CURRENT_SOURCE_DIR}/short_unitigs/check.py $<TARGET_FILE:check_short_unitigs>)
     endif()
 endif()
+
+# The CLI works in CPU-only builds. pysam is a test dependency only.
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    execute_process(COMMAND ${Python3_EXECUTABLE} -E -c "import pysam"
+        RESULT_VARIABLE pysam_status ERROR_QUIET)
+    if(pysam_status EQUAL 0)
+        add_test(NAME reassign COMMAND ${Python3_EXECUTABLE} -E
+            ${CMAKE_CURRENT_SOURCE_DIR}/reassign_parity.py $<TARGET_FILE:amber>)
+    endif()
+endif()
