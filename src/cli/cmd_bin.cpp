@@ -4,6 +4,7 @@
 #include "cli_common.h"
 #include "../bin2_config.h"
 #include "../bin2/io/graph_archive.h"
+#include "../bin2/io/short_unitig_placement.h"
 #include <iostream>
 #include <string>
 #include <cstring>
@@ -14,7 +15,7 @@
 
 namespace amber {
 
-extern int run_bin2(const Bin2Config& config, GraphArchive* archive = nullptr);
+extern int run_bin2(const Bin2Config& config, GraphArchive* archive = nullptr, ShortUnitigPlacement* auxiliary = nullptr);
 
 static std::string default_sample_label(const std::string& path) {
     std::string stem = std::filesystem::path(path).filename().string();
@@ -24,6 +25,7 @@ static std::string default_sample_label(const std::string& path) {
 
 int cmd_bin(int argc, char** argv) {
     Bin2Config config;
+    std::string auxiliary_manifest;
 
     if (argc > 2 && std::string(argv[2]) == "--graph-archive") {
         if (argc != 6 || std::string(argv[4]) != "--output") {
@@ -51,6 +53,7 @@ int cmd_bin(int argc, char** argv) {
             std::cout << "Usage: amber bin2 [options]\n\n"
                       << "AMBER contrastive binner (ancient DNA-aware metagenomic binner)\n\n"
                       << "Required:\n"
+                      << "  --short-unitig-placement FILE  Place auxiliary short unitigs using a checked competitive-reference manifest\n"
                       << "  --contigs FILE         Input contigs FASTA\n"
                       << "  --bam FILE             BAM file (reads mapped to contigs)\n"
                       << "  --output DIR           Output directory\n\n"
@@ -138,6 +141,10 @@ int cmd_bin(int argc, char** argv) {
                       << "Damage Profile:\n"
                       << "  --damage-positions N   Terminal positions for smiley plot and likelihood (default: 15, max: 25)\n";
             return 0;
+        }
+        else if (arg == "--short-unitig-placement" && i + 1 < argc) {
+            if (!auxiliary_manifest.empty()) throw std::invalid_argument("duplicate --short-unitig-placement");
+            auxiliary_manifest = argv[++i];
         }
         else if (arg == "--contigs" && i + 1 < argc) {
             config.contigs_path = argv[++i];
@@ -374,7 +381,18 @@ int cmd_bin(int argc, char** argv) {
         return 1;
     }
 
-    return run_bin2(config);
+    if (auxiliary_manifest.empty()) return run_bin2(config);
+    if (!config.embeddings_file.empty()) {
+        std::cerr << "Short-unitig placement requires the full core binning pipeline.\n";
+        return 1;
+    }
+    try {
+        ShortUnitigPlacement auxiliary(auxiliary_manifest, config.contigs_path);
+        return run_bin2(config, nullptr, &auxiliary);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
 }
 
 }  // namespace amber

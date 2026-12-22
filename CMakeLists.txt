@@ -243,6 +243,7 @@ if(AMBER_USE_TORCH)
     list(APPEND AMBER_CORE_SOURCES
         src/bin2.cpp
         src/bin2/io/graph_archive.cpp
+        src/bin2/io/short_unitig_placement.cpp
         src/cli/cmd_bin.cpp
     )
 else()

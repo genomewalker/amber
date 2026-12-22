@@ -62,6 +62,7 @@
 
 #include "bin2_config.h"
 #include "bin2/io/graph_archive.h"
+#include "bin2/io/short_unitig_placement.h"
 
 namespace amber {
 
@@ -1038,7 +1039,7 @@ std::unordered_map<std::string, int64_t> load_contig_lengths(const std::string& 
     return lengths;
 }
 
-int run_bin2(const Bin2Config& config, GraphArchive* archive) {
+int run_bin2(const Bin2Config& config, GraphArchive* archive, ShortUnitigPlacement* auxiliary) {
     std::cerr << "[DEBUG] run_bin2 started\n" << std::flush;
     Bin2Logger log(config.verbose);
     std::cerr << "[DEBUG] logger created\n" << std::flush;
@@ -1068,6 +1069,12 @@ int run_bin2(const Bin2Config& config, GraphArchive* archive) {
             stem.rfind("bin_", 0) == 0) {
             stale_bin_files.push_back(p);
         }
+    }
+    // A new run owns these provenance files just as it owns bin_*.fa.
+    // Avoid leaving an earlier auxiliary assignment attached to a core-only run.
+    for (const char* name : {"auxiliary_inputs.tsv", "auxiliary_pairs.tsv", "auxiliary_membership.tsv"}) {
+        const auto path = std::filesystem::path(config.output_dir) / name;
+        if (std::filesystem::is_regular_file(path)) stale_bin_files.push_back(path);
     }
     std::sort(stale_bin_files.begin(), stale_bin_files.end(),
               [](const std::filesystem::path& a, const std::filesystem::path& b) {
@@ -2711,12 +2718,28 @@ int run_bin2(const Bin2Config& config, GraphArchive* archive) {
         }
     }
 
+    // Place auxiliary units while core clusters are still in memory. Core
+    // eligibility is frozen before placement, including the native size cutoff.
+    std::map<int,std::string> auxiliary_bin_names;
+    if (auxiliary) {
+        auxiliary->assign(contigs, clusters, config.min_bin_size);
+        for (const auto& bin : bin_sizes) {
+            if (bin.second >= static_cast<size_t>(config.min_bin_size)) {
+                auto name = "bin_" + std::to_string(auxiliary_bin_names.size());
+                auxiliary_bin_names.emplace(bin.first, std::move(name));
+            }
+        }
+        auxiliary->write_provenance(config.output_dir, auxiliary_bin_names);
+    }
+
     // Write bins (only those meeting min_bin_size)
     int bin_idx = 0;
     size_t total_binned = 0;
     std::unordered_map<int, std::string> label_to_name;  // cluster_id → display name
     std::ofstream stats(config.output_dir + "/bin_stats.tsv");
-    stats << "bin\tcontigs\ttotal_bp\tmean_coverage\tmean_gc\n";
+    stats << "bin\tcontigs\ttotal_bp\tmean_coverage\tmean_gc";
+    if (auxiliary) stats << "\tcore_contigs\tauxiliary_contigs\tcore_mean_coverage";
+    stats << "\n";
 
     for (auto& [cluster_id, members] : clusters) {
         // Calculate total_bp
@@ -2751,11 +2774,30 @@ int run_bin2(const Bin2Config& config, GraphArchive* archive) {
             sum_gc += static_cast<double>(gc) / seq.length();
         }
 
-        stats << bin_name << "\t" << members.size() << "\t" << total_bp << "\t"
-              << std::fixed << std::setprecision(2) << sum_cov / members.size() << "\t"
-              << std::setprecision(4) << sum_gc / members.size() << "\n";
-
-        total_binned += members.size();
+        size_t auxiliary_count = 0;
+        if (auxiliary) {
+            if (auxiliary_bin_names.at(cluster_id) != bin_name)
+                throw std::logic_error("inconsistent native bin numbering");
+            for (const auto& unit : auxiliary->members(cluster_id)) {
+                out << ">short141__" << unit.id << '\n';
+                const auto& seq = unit.sequence;
+                for (size_t i = 0; i < seq.size(); i += 80)
+                    out << seq.substr(i, 80) << '\n';
+                size_t gc = std::count(seq.begin(), seq.end(), 'G') + std::count(seq.begin(), seq.end(), 'C');
+                sum_gc += static_cast<double>(gc) / seq.size();
+                total_bp += seq.size();
+                ++auxiliary_count;
+            }
+        }
+        const size_t count = members.size() + auxiliary_count;
+        stats << bin_name << "\t" << count << "\t" << total_bp << "\t" << std::fixed;
+        if (auxiliary_count) stats << "NA";
+        else stats << std::setprecision(2) << sum_cov / members.size();
+        stats << "\t" << std::setprecision(4) << sum_gc / count;
+        if (auxiliary) stats << "\t" << members.size() << "\t" << auxiliary_count
+                             << "\t" << std::setprecision(2) << sum_cov / members.size();
+        stats << "\n";
+        total_binned += count;
         bin_idx++;
     }
 
