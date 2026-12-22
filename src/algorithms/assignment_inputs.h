@@ -539,6 +539,7 @@ workflow(const std::vector<std::string> &args,
       return args[i];
     };
     if(a=="--interior-veto") {auto v=value();if(v!="off"&&v!="ta"&&v!="raw-ctga")throw std::runtime_error("invalid interior veto scope");sample_options.interior_veto=v;forward.insert(forward.end(),{a,v});}
+    else if(a=="--joint-genotype") {sample_options.joint_genotype=true;forward.push_back(a);}
     else if(a=="--genotype-oxidation") forward.push_back(a);
     else if(a=="--damage-genotype") {sample_options.genotype=true;sample_options.mixed=true;forward.push_back(a);}
     else if(a=="--genotype-posterior") {auto v=value();sample_options.genotype_posterior=probability(v);forward.insert(forward.end(),{a,v});}
@@ -647,6 +648,8 @@ workflow(const std::vector<std::string> &args,
                               "--fixed-damage") == forward.end())
     throw std::runtime_error("--split-halves requires --fixed-damage; floor is "
                              "conditional on shared estimation");
+  if (sample_options.joint_genotype && !sample_options.genotype)
+    throw std::runtime_error("--joint-genotype requires --damage-genotype");
   if (sample_options.report &&
       (!sample_options.min_shared || !sample_options.max_discordance))
     throw std::runtime_error(

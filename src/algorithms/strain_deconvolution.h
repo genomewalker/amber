@@ -1,6 +1,7 @@
 #include "interior_support.h"
 #include "evidence_read_filter.h"
 #pragma once
+#include "joint_genotype.h"
 #include "damage_refit_counts.h"
 #include "molecule_routes.h"
 #include "consensus_policy.h"
@@ -92,6 +93,7 @@ struct DeconvolutionConfig {
     bool consensus_channel_all = false; // separately labelled unweighted library consensus
     bool no_harmonize = false;       // opt-in: no direct cross-channel copy
     const DamageModelResult* genotype_model=nullptr;
+    bool joint_genotype=false;
     genotypes::Policy genotype_policy;
     std::string genotype_spool;
     const genotypes::binary::Header* genotype_binary_header=nullptr;
@@ -2169,7 +2171,14 @@ inline DeconvolutionResult deconvolve_contig(
                     int end=interior?0:(o.dist_5p<=10?1:0)|(o.dist_3p<=10?2:0);if(!interior&&!end)end=3;
                     int role=unknown?3:r->molecule.route==MoleculeRoute::pair?((r->read->core.flag&BAM_FREAD1)?1:2):0;
                     uint8_t flags=o.obs_idx|(end<<2)|(reverse?16:0)|(role<<5)|(unknown?128:0);
-                    evidence.observations.push_back({genotypes::quantize(genotype_emission_probabilities(observation,*config.genotype_model)),1,o.obs_idx,interior,flags});
+                    auto emission=genotype_emission_probabilities(observation,*config.genotype_model);
+                    if (config.joint_genotype) {
+                        auto *tag=bam_aux_get(r->read,"ZP");
+                        if (!tag || (*tag!='f' && *tag!='d'))
+                            throw std::runtime_error("joint genotype requires floating ZP");
+                        emission=genotypes::placement_emission(emission,bam_aux2f(tag));
+                    }
+                    evidence.observations.push_back({genotypes::quantize(emission),1,o.obs_idx,interior,flags});
                 }
             }
             ancient[pos]=a.majority(min_depth);modern[pos]=m.majority(min_depth);

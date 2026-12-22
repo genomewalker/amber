@@ -84,6 +84,7 @@ struct DeconvolveConfig {
     bool consensus_channel_all = false;
     bool no_harmonize = false;
     bool damage_genotype = false;
+    bool joint_genotype = false;
     bool oxidation = false;
     int genotype_folds = 10;
     double genotype_posterior = .99;
@@ -254,6 +255,8 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             std::cerr<<"Error: posterior-only C1 calling is not implemented; use the declared strict-majority policy\n";return 1;
         } else if (arg == "--no-harmonize") {
             config.no_harmonize=true;
+        } else if (arg == "--joint-genotype") {
+            config.joint_genotype=true;
         } else if (arg == "--genotype-oxidation") {
             config.oxidation=true;
         } else if (arg == "--interior-veto" && i+1<argc) {
@@ -321,6 +324,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         sam_close(sf);
     }
 
+    if(config.joint_genotype&&!config.damage_genotype)throw std::runtime_error("--joint-genotype requires --damage-genotype");
     if(config.interior_veto!="off"&&!config.damage_genotype)throw std::runtime_error("interior veto requires --damage-genotype");
     if(!config.damage_genotype)for(int i=1;i<argc;++i)if(std::string(argv[i])=="--genotype-folds"||std::string(argv[i])=="--genotype-posterior")throw std::runtime_error("genotype options require --damage-genotype");
     if(config.damage_genotype && (!profile_request || !config.pair_ends || !config.fixed_damage ||
@@ -473,6 +477,10 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
           << "\nmixed\t" << profile_request->genotype_mixed << "\nmixed_depth\t" << profile_request->genotype_mixed_depth
           << "\nminor\t" << profile_request->genotype_minor << '\n';
         if(config.oxidation)rate_policy<<"oxidation_ct_competing_v1\t"<<sha256_file((std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv").string())<<'\n';
+        if (config.joint_genotype)
+            rate_policy << "placement_emission\tzp_uniform_background_v1\n"
+                        << "library_guard\tindependent_vs_shared_BF_"
+                        << genotypes::independent_odds << "\n";
         genotype_rate_policy_sha=sha256_text(rate_policy.str());
         std::filesystem::create_directories(std::filesystem::path(config.output_dir)/"genotype_spool");
         std::ofstream provenance(std::filesystem::path(config.output_dir)/"genotype_provenance.tsv");provenance.exceptions(std::ios::badbit|std::ios::failbit);
@@ -613,6 +621,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             auto deconv_config=worker_config;
             if(config.damage_genotype) {
                 deconv_config.genotype_binary_header=capture_genotype?&genotype_header:nullptr;deconv_config.genotype_contig_index=ci;
+                deconv_config.joint_genotype=config.joint_genotype;
                 deconv_config.genotype_model=&genotype_fit.models.at(genotype_fit.assignments.at(contigs[ci].id));
                 deconv_config.genotype_spool=(std::filesystem::path(config.output_dir)/"genotype_spool"/(sha256_text(contigs[ci].id)+".tsv")).string();
             }
@@ -1082,7 +1091,7 @@ int run_deconvolver(int argc, char **argv) {
                                          "--bam",
                                          "--bam-list",
                                          "--consensus-channel",
-                                         "--genotype-oxidation", "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
+                                         "--joint-genotype", "--genotype-oxidation", "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
                                          "--consensus-mask-ends",
                                          "--consensus-min-depth",
                                          "--consensus-min-post",

@@ -2,6 +2,7 @@
 #pragma once
 #include "consensus_policy.h"
 #include "genotype_evidence.h"
+#include "joint_genotype.h"
 #include "sequence_utils.h"
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace amber::samples {
@@ -32,6 +34,7 @@ struct Options {
   std::set<std::string> replicate_samples{"S17", "S13", "S16"};
   int threads=1;
   bool contig_parallel=true;
+  bool joint_genotype=false;
 };
 struct Input {
   std::string library, sample;
@@ -211,13 +214,19 @@ enum MaskFlag : uint16_t {
   mixed_site = 128,
   library_discordance = 256,
   low_depth = 512,
-  library_mixture = 1024
+  library_mixture = 1024,
+  recovered_mixture = 2048,
+  library_likelihood_conflict = 4096
 };
 struct Decision {
   ConsensusTableRow row;
+  std::array<double,4> allele_posterior{.25,.25,.25,.25};
   std::string genotype_extra,genotype_reason;
   const genotypes::Evidence* evidence=nullptr;
   char majority = 'N', unmasked = 'N', masked = 'N';
+  char interior = 'N';
+  int interior_depth = 0;
+  bool unanimous_interior = false;
   bool mixed = false, fixed = false, discordant = false, library_mixed = false;
 };
 inline Decision decide(const Cell &c, int min_depth, const Options &options,
@@ -251,6 +260,18 @@ inline Decision decide(const Cell &c, int min_depth, const Options &options,
     if(!c.evidence.enabled)throw std::runtime_error("missing damage genotype evidence");
     genotypes::Policy policy{min_depth,options.genotype_posterior,options.mixed,options.mixed_depth,options.minor,options.interior_veto};
     d.evidence=&c.evidence;genotype=genotypes::call_site(c.evidence,policy);d.mixed=genotype.full.mixed;
+    d.allele_posterior = genotype.full.posterior;
+    d.interior = genotype.interior.base;
+    d.interior_depth = genotype.interior.depth;
+    if (d.interior != 'N' && d.interior_depth >= 3 && genotype.interior.posterior[
+            std::string_view("ACGT").find(d.interior)] >= .99) {
+      const auto allele = std::string_view("ACGT").find(d.interior);
+      d.unanimous_interior = std::all_of(
+          c.evidence.observations.begin(), c.evidence.observations.end(),
+          [allele](const auto &o) {
+            return !o.count || !o.interior || size_t(o.observed_base) == allele;
+          });
+    }
     d.genotype_extra=genotypes::extra(c.evidence,genotype);d.genotype_reason=genotype.reason;
   }
   d.unmasked = discordant ? 'N' : options.genotype?genotype.full.unmasked:d.majority;
@@ -273,14 +294,85 @@ inline Decision decide(const Cell &c, int min_depth, const Options &options,
     d.row.flags |= library_mixture;
   return d;
 }
+// An isolated mixed-library veto can obscure a dominant base in a pool.
+// Never use another sample, a reference allele or a missing library as a vote.
+inline void guard_library_likelihood(Decision &pool,
+                                      const std::vector<Decision> &calls,
+                                      const std::vector<size_t> &members) {
+  if (members.size() < 2 || pool.unmasked == 'N') return;
+  if (genotypes::shared_log_bf(calls,members) <= -std::log(genotypes::independent_odds)) {
+    pool.masked = pool.row.called = 'N';
+    pool.fixed = false;
+    pool.row.flags |= table_uncalled | library_likelihood_conflict;
+  }
+}
+
+struct MixedReview {
+  const char *reason = nullptr; // No mixed-library veto to review.
+  std::optional<size_t> strong = std::nullopt; // Empty until the library checks ran.
+  bool recovered = false;
+};
+
+inline MixedReview review_mixture(const Decision &pool,
+                                  const std::vector<Decision> &calls,
+                                  const std::vector<size_t> &members) {
+  if (!pool.library_mixed) return {};
+  if (pool.row.flags & library_likelihood_conflict) return {"library_likelihood_conflict"};
+  if (pool.discordant) return {"discordant_fixed"};
+  if (pool.mixed) return {"pooled_mixed"};
+  if (pool.masked != 'N' || pool.genotype_reason != "PASS")
+    return {"genotype_veto"};
+  if (members.size() < 3) return {"too_few_libraries"};
+
+  const char base = pool.unmasked;
+  const auto allele = std::string_view("ACGT").find(base);
+  if (allele == std::string_view::npos || pool.interior != base ||
+      !(pool.row.posterior >= 0.99 && pool.row.support_fraction >= 0.90))
+    return {"pool_support"};
+
+  size_t strong = 0;
+  bool residual_support = true, interior_corroboration = false;
+  for (const size_t j : members) {
+    const auto &lib = calls.at(j);
+    const auto &r = lib.row;
+    if (lib.interior != 'N' && lib.interior != base)
+      return {"opposing_interior"};
+    if (lib.masked == base && lib.genotype_reason == "PASS" &&
+        r.depth >= 5 && r.support_fraction >= 0.90 && r.posterior >= 0.99 &&
+        lib.interior == base && lib.interior_depth >= 2) {
+      ++strong;
+    } else {
+      // Every remaining member, including the mixed one, must corroborate it.
+      const bool raw_support = r.depth >= 3 && 3ULL * r.raw[allele] >= 2ULL * r.depth;
+      // Only a mixed member can use this path. All non-terminal observations
+      // must agree and the full-library call must favour the same base.
+      const bool inside = lib.mixed && lib.genotype_reason == "likelihood_mixed" &&
+          lib.unmasked == base && lib.interior == base && lib.unanimous_interior &&
+          lib.interior_depth >= 3 && 2ULL * r.raw[allele] > r.depth &&
+          r.posterior >= .99;
+      residual_support &= raw_support || inside;
+      interior_corroboration |= !raw_support && inside;
+    }
+  }
+  if (strong < 2) return {"library_support", strong};
+  if (!residual_support) return {"remaining_library_support", strong};
+  return {interior_corroboration ? "recovered_interior" : "recovered", strong, true};
+}
+
 inline uint8_t state(const Decision &d) {
   auto pos = std::string("NACGT").find(d.masked);
   return uint8_t(pos) | ((d.mixed || d.library_mixed) ? 8 : 0) |
          (d.fixed ? 16 : 0);
 }
+// The mixture bit records evidence even after recovery. Only an N is masked.
+inline bool masked_by_mixture(uint8_t code) {
+  return (code & 8) && !(code & 7);
+}
 struct Entity {
   std::string id, sample, kind;
   std::ofstream unmasked, masked, table, mask;
+  std::ofstream strict, audit;
+  std::string strict_sequence;
   std::vector<uint8_t> states;
   std::string sequence, masked_sequence;
   std::unique_ptr<genotypes::binary::Writer> evidence_writer;
@@ -288,7 +380,8 @@ struct Entity {
   fs::path directory;
   explicit Entity(std::string i, std::string s, std::string k,
                   const fs::path &dir, const Options &options, int min_depth,
-                  const genotypes::binary::Header* metadata=nullptr,const fs::path& shared={})
+                  const genotypes::binary::Header* metadata=nullptr,const fs::path& shared={},
+                  size_t member_count=1)
       : id(std::move(i)), sample(std::move(s)), kind(std::move(k)) {
     directory=dir;
     fs::create_directories(dir);
@@ -296,6 +389,13 @@ struct Entity {
     masked = output(dir / (id + "_masked.fa"));
     table = output(dir / "consensus_table.tsv");
     mask = output(dir / "mask.tsv");
+    if (kind == "sample" && options.genotype && options.mixed && member_count >= 3) {
+      strict = output(dir / (id + "_strict_masked.fa"));
+      audit = output(dir / "mixed_library_recovery.tsv");
+      audit << "contig\tpos\tstrict\tfinal\tdecision\tlibraries\tstrong\t"
+               "pool_call\tpool_interior\tpool_posterior\tpool_support\n"
+            << std::setprecision(17);
+    }
     if(options.genotype){
       if(!metadata)throw std::runtime_error("missing primary evidence metadata");
       auto path=shared.empty()?dir/"genotype_evidence.bin":shared;
@@ -317,7 +417,8 @@ struct Entity {
           << "; mixed_depth=" << options.mixed_depth << "\n"
           << "# "
              "extra_flags=128:mixed,256:discordant_fixed_libraries,512:depth_3_"
-             "or_4,1024:mixed_library_veto\n"
+             "or_4,1024:mixed_library_veto"
+          << (audit.is_open() ? ",2048:recovered_mixed_library\n" : "\n")
           << "# called_base matches authoritative masked FASTA; unmasked_base "
              "matches all_consensus.fa; fixed means a supported non-mixed "
              "call, not "
@@ -327,6 +428,30 @@ struct Entity {
              "base\tmixed\tfixed\tdiscordant_fixed_libraries\tmixed_"
              "libraries\tmask_reason\n";
     mask << "contig\tpos\treason\n";
+  }
+  // Apply recovery only to the sample. The per-library calls and the pooled
+  // genotype likelihoods remain the original evidence for this decision.
+  void emit_sample(const std::string &contig, int pos, Decision d,
+                   const std::vector<Decision> &calls,
+                   const std::vector<size_t> &members) {
+    if (audit.is_open()) {
+      strict_sequence += d.masked;
+      const auto review = review_mixture(d, calls, members);
+      if (review.recovered) {
+        d.masked = d.row.called = d.unmasked;
+        d.row.flags &= ~table_uncalled;
+        d.row.flags |= recovered_mixture;
+        // A corroborated dominant base does not imply fixation.
+        d.fixed = false;
+      }
+      if (review.reason) {
+        audit << contig << '\t' << pos + 1 << "\tN\t" << d.masked << '\t'
+              << review.reason << '\t' << members.size() << '\t' << (review.strong ? std::to_string(*review.strong) : "NA")
+              << '\t' << d.unmasked << '\t' << d.interior << '\t'
+              << d.row.posterior << '\t' << d.row.support_fraction << '\n';
+      }
+    }
+    emit(contig, pos, std::move(d));
   }
   void emit(const std::string &contig, int pos, Decision d) {
     timing::Phase phase("g5_masking");
@@ -343,9 +468,11 @@ struct Entity {
     if(!d.genotype_reason.empty()&&d.genotype_reason!="PASS")reason=d.genotype_reason;
     if (d.mixed)
       reason = kind == "sample" ? "pooled_mixed" : "library_mixed";
+    if (d.row.flags & library_likelihood_conflict)
+      reason += (reason.empty() ? "" : ";") + std::string("library_likelihood_conflict");
     if (d.discordant)
       reason += (reason.empty() ? "" : ";") + std::string("discordant_fixed");
-    if ((d.row.flags & library_mixture) != 0)
+    if ((d.row.flags & library_mixture) && !(d.row.flags & recovered_mixture))
       reason += (reason.empty() ? "" : ";") + std::string("library_mixed");
     table << (reason.empty() ? "." : reason) << '\n';
     if (!reason.empty())
@@ -356,7 +483,9 @@ struct Entity {
   }
   void finish_contig(const std::string &contig) {
     for (auto item : {std::make_pair(&unmasked, &sequence),
-                      std::make_pair(&masked, &masked_sequence)}) {
+                      std::make_pair(&masked, &masked_sequence),
+                      std::make_pair(&strict, &strict_sequence)}) {
+      if (!item.first->is_open()) continue;
       *item.first << '>' << contig << '\n';
       for (size_t i = 0; i < item.second->size(); i += 80)
         *item.first << item.second->substr(i, 80) << '\n';
@@ -365,6 +494,8 @@ struct Entity {
   }
   void close() {
     if(evidence_writer)evidence_writer->close();
+    if (strict.is_open()) strict.close();
+    if (audit.is_open()) audit.close();
     unmasked.close();
     masked.close();
     table.close();
@@ -373,12 +504,15 @@ struct Entity {
   void merge(const Entity& part) {
     for(auto item:{std::make_pair(&unmasked,fs::path("all_consensus.fa")),
                    std::make_pair(&masked,fs::path(id+"_masked.fa")),
+                   std::make_pair(&strict,fs::path(id+"_strict_masked.fa")),
+                   std::make_pair(&audit,fs::path("mixed_library_recovery.tsv")),
                    std::make_pair(&table,fs::path("consensus_table.tsv")),
                    std::make_pair(&mask,fs::path("mask.tsv"))}) {
+      if (!item.first->is_open()) continue;
       std::ifstream in(part.directory/item.second);if(!in)throw std::runtime_error("missing contig output");
       if(item.first==&table) {
         std::string line;while(std::getline(in,line))if(!line.empty()&&line[0]!='#')break;
-      } else if(item.first==&mask){std::string header;std::getline(in,header);}
+      } else if(item.first==&mask || item.first==&audit){std::string header;std::getline(in,header);}
       // Empty mask bodies are valid and ostream<<rdbuf would set failbit.
       std::array<char,65536> buffer;
       while(in){in.read(buffer.data(),buffer.size());item.first->write(buffer.data(),in.gcount());}
@@ -530,7 +664,7 @@ inline Result report(const fs::path &stage,
     for (const auto &entity : samples)
       if (entity->sample == sample)
         for (auto code : entity->states)
-          sample_mixed += bool(code & 8);
+          sample_mixed += masked_by_mixture(code);
     const double rate = shared_all ? double(differences) / shared_all
                                    : std::numeric_limits<double>::quiet_NaN();
     const std::string status = own.size() < 2 ? "SINGLE_LIBRARY"
@@ -589,6 +723,10 @@ inline Result write(const fs::path &stage, const std::vector<Input> &inputs,
   std::vector<std::unique_ptr<Entity>> libraries, samples;
   std::map<std::string, size_t> sample_indices;
   std::vector<size_t> group;
+  std::map<std::string, std::vector<size_t>> by_sample;
+  for (size_t j=0; j<inputs.size(); ++j)
+    by_sample[inputs[j].sample].push_back(j);
+  std::vector<const std::vector<size_t> *> members;
   for(const auto& input:inputs)readers.push_back(std::make_unique<TableReader>(input.table));
   if(!only_contig.empty())for(size_t i=0;i<readers.size();++i)
     readers[i]->seek_contig(only_contig,offsets->at(i).at(only_contig));
@@ -601,6 +739,7 @@ inline Result write(const fs::path &stage, const std::vector<Input> &inputs,
     if (it == sample_indices.end()) {
       size_t n = samples.size();
       sample_indices.emplace(input.sample, n);
+      members.push_back(&by_sample.at(input.sample));
       genotypes::binary::Header pooled_header;fs::path shared;
       if(options.genotype){
         pooled_header=reader.evidence_header();std::string provenance;size_t members=0;
@@ -613,7 +752,7 @@ inline Result write(const fs::path &stage, const std::vector<Input> &inputs,
       }
       samples.push_back(std::make_unique<Entity>(
           input.sample, input.sample, "sample",
-          stage / "samples" / input.sample, options, min_depth,options.genotype?&pooled_header:nullptr,shared));
+          stage / "samples" / input.sample, options, min_depth,options.genotype?&pooled_header:nullptr,shared,by_sample.at(input.sample).size()));
       group.push_back(n);
     } else
       group.push_back(it->second);
@@ -682,14 +821,19 @@ inline Result write(const fs::path &stage, const std::vector<Input> &inputs,
               fixed[g]=decision.masked;
             }
           }
-          for(size_t j=0;j<samples.size();++j)
+          for(size_t j=0;j<samples.size();++j) {
             sample_calls[k][j]=decide(pooled[k][j],min_depth,options,conflict[j],mixed[j]);
+            if (options.joint_genotype)
+              guard_library_likelihood(sample_calls[k][j], library_calls[k], *members[j]);
+          }
         } catch(...) {errors[k]=std::current_exception();}
       }
       for(size_t k=0;k<count;++k) {
         if(errors[k])std::rethrow_exception(errors[k]);
         for(size_t j=0;j<libraries.size();++j)libraries[j]->emit(sequence.id,begin+k,library_calls[k][j]);
-        for(size_t j=0;j<samples.size();++j)samples[j]->emit(sequence.id,begin+k,sample_calls[k][j]);
+        for (size_t j=0; j<samples.size(); ++j)
+          samples[j]->emit_sample(sequence.id, begin+k, std::move(sample_calls[k][j]),
+                                  library_calls[k], *members[j]);
       }
     }
     for(auto* entities:{&libraries,&samples})for(auto& entity:*entities)entity->finish_contig(sequence.id);

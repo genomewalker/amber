@@ -33,7 +33,9 @@ inline Site call_site(const Evidence &e, const Policy &policy) {
   result.interior = infer(inside, policy);
   result.base = result.full.base;
   result.reason = result.full.reason;
-  if (result.base != 'N' && result.base != e.reference &&
+  // An interior conflict has the same evidential weight for a retained
+  // assembly allele as for a proposed substitution.
+  if (result.base != 'N' &&
       result.interior.base != 'N' && result.interior.base != result.base) {
     result.base = 'N';
     result.reason = "interior_rescue_conflict";
