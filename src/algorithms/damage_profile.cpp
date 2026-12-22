@@ -1,4 +1,5 @@
 #include "damage_profile.h"
+#include "molecule_routes.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -8,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <iostream>
 #include <htslib/hts.h>
 #include <htslib/sam.h>
@@ -1007,11 +1009,46 @@ static CurveFitResult fit_exponential_curve(const std::vector<uint64_t> &n_arr,
   return result;
 }
 
+// Numerically refine the declared fixed-concentration likelihood; do not change
+// concentration to force truth recovery. Joint baseline fitting uses all supplied
+// positions, unlike the legacy interior plug-in estimate. No SE is inferred here.
+static CurveFitResult refine_exponential_curve(const std::vector<uint64_t>&n,
+                                               const std::vector<uint64_t>&k) {
+  auto legacy=fit_exponential_curve(n,k);auto best=legacy;
+  best.concentration=100.0;
+  auto score=[&](double a,double l,double b){
+    if(a<0||a>0.5||l<0.01||l>5||b<1e-8||b>0.5||a+b>=1)return -1e300;
+    return compute_log_lik_ancient(n,k,a,l,b,100.0);
+  };
+  double best_ll=score(best.amplitude,best.lambda,best.baseline);
+  for(double initial_lambda:{legacy.lambda,0.3,0.7,1.2}) {
+    std::array<double,3> x{legacy.amplitude,initial_lambda,std::clamp(legacy.baseline,1e-8,0.5)};
+    double ll=score(x[0],x[1],x[2]);
+    std::array<double,3> steps{0.02,0.1,0.005};
+    for(int iteration=0;iteration<400;++iteration) {
+      bool improved=false;
+      for(int p=0;p<3;++p)for(double sign:{-1.0,1.0}) {
+        auto trial=x;trial[p]+=sign*steps[p];double candidate=score(trial[0],trial[1],trial[2]);
+        if(candidate>ll+1e-10){x=trial;ll=candidate;improved=true;}
+      }
+      if(!improved){for(auto&s:steps)s*=0.5;if(steps[1]<1e-6)break;}
+    }
+    if(ll>best_ll){best_ll=ll;best.amplitude=x[0];best.lambda=x[1];best.baseline=x[2];}
+  }
+  best.log_lik=best_ll;best.amplitude_se=best.lambda_se=best.baseline_se=std::numeric_limits<double>::quiet_NaN();
+  double mean=0;size_t valid=0;
+  for(size_t z=0;z<n.size();++z)if(n[z]){mean+=double(k[z])/n[z];++valid;}
+  if(valid)mean/=valid;double ss=0,residual=0;
+  for(size_t z=0;z<n.size();++z)if(n[z]){double observed=double(k[z])/n[z],pred=best.baseline+best.amplitude*std::exp(-best.lambda*z);ss+=(observed-mean)*(observed-mean);residual+=(observed-pred)*(observed-pred);}
+  best.r_squared=ss>0?std::max(0.0,1-residual/ss):0;
+  return best;
+}
+
 DamageModelResult fit_damage_model(const std::vector<uint64_t> &n_5p,
                                    const std::vector<uint64_t> &k_5p,
                                    const std::vector<uint64_t> &n_3p,
                                    const std::vector<uint64_t> &k_3p,
-                                   double prior_ancient) {
+                                   double prior_ancient, bool refine_fit) {
   DamageModelResult result;
   size_t n_positions = n_5p.size();
 
@@ -1059,8 +1096,8 @@ DamageModelResult fit_damage_model(const std::vector<uint64_t> &n_5p,
   }
 
   // Fit separate curves for 5' and 3' ends
-  CurveFitResult fit_5p = fit_exponential_curve(n_5p, k_5p);
-  CurveFitResult fit_3p = fit_exponential_curve(n_3p, k_3p);
+  CurveFitResult fit_5p = refine_fit ? refine_exponential_curve(n_5p,k_5p) : fit_exponential_curve(n_5p, k_5p);
+  CurveFitResult fit_3p = refine_fit ? refine_exponential_curve(n_3p,k_3p) : fit_exponential_curve(n_3p, k_3p);
 
   // Populate 5' curve parameters
   result.curve_5p.amplitude = fit_5p.amplitude;
@@ -1196,6 +1233,52 @@ static std::string detect_library_type_from_rates(const std::vector<uint64_t> &n
   return "ds";
 }
 
+// Route-aware MD/CIGAR accumulation. Scratch buffers are reused across records;
+// each observed aligned reference base contributes once, never a sequenced gap.
+static void process_molecule_damage(bam1_t* b,const MoleculePlacement& route,const bam1_t* owner,
+    DamageAccumulator& acc,const DamageComputeConfig& config,std::vector<int>& ref_to_query,
+    std::vector<char>& reference) {
+  auto* tag=bam_aux_get(b,"MD");const char* md=tag?bam_aux2Z(tag):nullptr;
+  if(!md)return;
+  const int n=b->core.l_qseq,span=bam_endpos(b)-b->core.pos;
+  reference.assign(n,'N');ref_to_query.assign(span,-1);
+  const auto* cigar=bam_get_cigar(b);const auto*seq=bam_get_seq(b);const auto*qual=bam_get_qual(b);
+  int q=0,r=0;
+  for(int i=0;i<b->core.n_cigar;++i) {
+    int op=bam_cigar_op(cigar[i]),length=bam_cigar_oplen(cigar[i]);
+    if(op==BAM_CMATCH||op==BAM_CEQUAL||op==BAM_CDIFF)for(int j=0;j<length;++j) {
+      if(q+j<n&&r+j<span){ref_to_query[r+j]=q+j;reference[q+j]="=ACMGRSVTWYHKDBN"[bam_seqi(seq,q+j)];}
+    }
+    if(bam_cigar_type(op)&1)q+=length;
+    if(bam_cigar_type(op)&2)r+=length;
+  }
+  int offset=0;
+  for(size_t i=0;md[i];) {
+    if(std::isdigit(static_cast<unsigned char>(md[i]))) {
+      int count=0;while(std::isdigit(static_cast<unsigned char>(md[i])))count=count*10+(md[i++]-'0');offset+=count;
+    } else if(md[i]=='^') {
+      ++i;while(std::isalpha(static_cast<unsigned char>(md[i]))){++offset;++i;}
+    } else if(std::isalpha(static_cast<unsigned char>(md[i]))) {
+      if(offset>=0&&offset<span&&ref_to_query[offset]>=0)reference[ref_to_query[offset]]=std::toupper(md[i]);
+      ++offset;++i;
+    } else ++i;
+  }
+  const bool reverse=route.reverse;
+  auto complement=[](char base){return base=='A'?'T':base=='T'?'A':base=='C'?'G':base=='G'?'C':'N';};
+  for(int refpos=0;refpos<span;++refpos) {
+    int qp=ref_to_query[refpos];if(qp<0||qual[qp]<config.min_baseq)continue;
+    int rp=b->core.pos+refpos;
+    if(owner&&usable_reference_observation(owner,rp,config.min_baseq))continue;
+    char rb=reference[qp],ob="=ACMGRSVTWYHKDBN"[bam_seqi(seq,qp)];
+    if(reverse){rb=complement(rb);ob=complement(ob);}
+    if(ob!='A'&&ob!='C'&&ob!='G'&&ob!='T')continue;
+    int d5=route.route==MoleculeRoute::merged?(reverse?n-qp:qp+1):molecule_distance5(route,rp);
+    int d3=route.route==MoleculeRoute::merged?(reverse?qp+1:n-qp):molecule_distance3(route,rp);
+    if(rb=='C'&&d5>=1&&d5<=config.max_position){++acc.n_5p[d5-1];if(ob=='T')++acc.k_5p[d5-1];}
+    if(rb=='G'&&d3>=1&&d3<=config.max_position){++acc.n_3p[d3-1];if(ob=='A')++acc.k_3p[d3-1];}
+  }
+}
+
 bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analysis,
                              std::string &err_out, const DamageComputeConfig &config,
                              const std::unordered_set<std::string> *contig_filter) {
@@ -1225,8 +1308,41 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
   std::unordered_map<std::string, DamageAccumulator> accumulators;
   bam1_t *b = bam_init1();
 
-  while (sam_read1(sf, hdr, b) >= 0) {
-    process_alignment_damage(b, hdr, accumulators, config, contig_filter);
+  if(!config.pair_ends) {
+    while (sam_read1(sf, hdr, b) >= 0)process_alignment_damage(b, hdr, accumulators, config, contig_filter);
+  } else {
+    std::vector<bam1_t*> records;std::vector<int> ref_to_query;std::vector<char> reference;
+    int current=-1;bool sorted=true;
+    auto flush=[&]() {
+      if(records.empty())return;
+      auto routes=molecule_placements(records,config.min_mapq);
+      std::string name(hdr->target_name[current]);
+      auto it=accumulators.find(name);
+      if(it==accumulators.end())it=accumulators.emplace(name,DamageAccumulator(config.max_position)).first;
+      for(size_t i=0;i<records.size();++i)if(routes[i].selected) {
+        if(routes[i].route==MoleculeRoute::merged) {
+          process_alignment_damage(records[i],hdr,accumulators,config,contig_filter);continue;
+        }
+        const bam1_t* owner=routes[i].route==MoleculeRoute::pair&&!routes[i].leader?records[routes[i].mate]:nullptr;
+        process_molecule_damage(records[i],routes[i],owner,it->second,config,ref_to_query,reference);
+      }
+      for(auto* r:records)bam_destroy1(r);records.clear();
+    };
+    while(sam_read1(sf,hdr,b)>=0) {
+      if(b->core.tid<0||b->core.flag&(BAM_FUNMAP|BAM_FSECONDARY|BAM_FSUPPLEMENTARY))continue;
+      if(!(b->core.flag&BAM_FPAIRED)&&!rescued_single(b)) {
+        process_alignment_damage(b,hdr,accumulators,config,contig_filter);continue;
+      }
+      if(b->core.flag&BAM_FDUP)continue;
+      if(contig_filter&&!contig_filter->count(hdr->target_name[b->core.tid]))continue;
+      if(b->core.tid!=current) {
+        if(current>b->core.tid){sorted=false;break;}
+        flush();current=b->core.tid;
+      }
+      records.push_back(bam_dup1(b));
+    }
+    if(sorted)flush();else {for(auto*r:records)bam_destroy1(r);}
+    if(!sorted){bam_destroy1(b);bam_hdr_destroy(hdr);sam_close(sf);err_out="--pair-ends requires coordinate-sorted BAM";return false;}
   }
 
   bam_destroy1(b);
@@ -1262,7 +1378,7 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
 
     // Fit per-contig model
     analysis.per_contig_model[contig] = fit_damage_model(
-      acc.n_5p, acc.k_5p, acc.n_3p, acc.k_3p, 0.5);
+      acc.n_5p, acc.k_5p, acc.n_3p, acc.k_3p, 0.5, config.refine_fit);
   }
 
   auto t_percontig = std::chrono::high_resolution_clock::now();
@@ -1270,7 +1386,7 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
 
   // Fit global model
   analysis.global_model = fit_damage_model(global_n_5p, global_k_5p,
-                                            global_n_3p, global_k_3p, 0.5);
+                                            global_n_3p, global_k_3p, 0.5, config.refine_fit);
 
   auto t_global = std::chrono::high_resolution_clock::now();
   auto global_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_global - t_percontig).count();

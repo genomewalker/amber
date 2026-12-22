@@ -70,6 +70,28 @@ struct DeconvolveConfig {
     // Modern read BAM output
     bool write_modern_bam = false;
     double modern_bam_threshold = 0.2;
+
+    // Both read pools (ancient_reads.bam, modern_reads.bam) and strict channels
+    bool write_read_pools = false;
+    double ancient_bam_threshold = 0.8;
+    bool strict_channels = false;
+    int consensus_min_depth = 0;
+    bool consensus_channel_all = false;
+    bool no_harmonize = false;
+    int consensus_mask_ends = 0;
+    bool write_consensus_table = false;
+    double divergence = 0.0;
+    bool shared_background = false;
+    bool leave_one_site_out = false;
+    bool em_unweighted = false;
+    bool fixed_damage = false;
+    bool fix_damage_refit = false;
+    bool fix_damage_fit = false;
+    bool fix_classifier_strand = false;
+    bool pair_molecule = false;
+    bool pair_ends = false;
+    bool loo_prior_fallback = false;
+    bool report_loglik = false;
 };
 
 static void write_damage_profile(const std::string &filename, const DamageAnalysis &analysis) {
@@ -200,10 +222,55 @@ int run_deconvolver(int argc, char** argv) {
             config.prior_ancient = std::stod(argv[++i]);
         } else if (arg == "--write-position-stats") {
             config.write_position_stats = true;
+        } else if (arg == "--write-consensus-table") {
+            config.write_consensus_table=true;
         } else if (arg == "--write-modern-bam") {
             config.write_modern_bam = true;
         } else if (arg == "--modern-bam-threshold" && i + 1 < argc) {
             config.modern_bam_threshold = std::stod(argv[++i]);
+        } else if (arg == "--write-read-pools") {
+            config.write_read_pools = true;
+        } else if (arg == "--ancient-bam-threshold" && i + 1 < argc) {
+            config.ancient_bam_threshold = std::stod(argv[++i]);
+        } else if (arg == "--strict-channels") {
+            config.strict_channels = true;
+        } else if (arg == "--consensus-min-depth" && i+1<argc) {
+            config.consensus_min_depth=std::stoi(argv[++i]);
+            if(config.consensus_min_depth<1){std::cerr<<"Error: --consensus-min-depth must be >=1\n";return 1;}
+        } else if (arg == "--consensus-channel" && i+1<argc) {
+            if(std::string(argv[++i])!="all"){std::cerr<<"Error: supported opt-in --consensus-channel value is all\n";return 1;}
+            config.consensus_channel_all=true;
+        } else if (arg == "--consensus-min-post") {
+            std::cerr<<"Error: posterior-only C1 calling is not implemented; use the declared strict-majority policy\n";return 1;
+        } else if (arg == "--no-harmonize") {
+            config.no_harmonize=true;
+        } else if (arg == "--consensus-mask-ends"&&i+1<argc) {
+            config.consensus_mask_ends=std::stoi(argv[++i]);
+            if(config.consensus_mask_ends<0){std::cerr<<"Error: consensus mask must be >=0\n";return 1;}
+        } else if (arg == "--divergence" && i + 1 < argc) {
+            config.divergence = std::stod(argv[++i]);
+        } else if (arg == "--leave-one-site-out") {
+            config.leave_one_site_out = true;
+        } else if (arg == "--em-unweighted") {
+            config.em_unweighted = true;
+        } else if (arg == "--shared-background") {
+            config.shared_background = true;
+        } else if (arg == "--fixed-damage") {
+            config.fixed_damage = true;
+        } else if (arg == "--fix-damage-refit") {
+            config.fix_damage_refit = true;
+        } else if (arg == "--fix-damage-fit") {
+            config.fix_damage_fit = true;
+        } else if (arg == "--fix-classifier-strand") {
+            config.fix_classifier_strand = true;
+        } else if (arg == "--pair-molecule") {
+            config.pair_molecule = true;
+        } else if (arg == "--pair-ends") {
+            config.pair_ends = true;config.pair_molecule = true;
+        } else if (arg == "--loo-prior-fallback") {
+            config.loo_prior_fallback = true;
+        } else if (arg == "--report-loglik") {
+            config.report_loglik = true;
         }
     }
 
@@ -213,6 +280,26 @@ int run_deconvolver(int argc, char** argv) {
         return 1;
     }
 
+    // Without an index every contig query returns nothing and all reads go unclassified: refuse to run.
+    {
+        samFile* sf = sam_open(config.bam_file.c_str(), "r");
+        hts_idx_t* idx = sf ? sam_index_load(sf, config.bam_file.c_str()) : nullptr;
+        if (!sf || !idx) {
+            std::cerr << "Error: cannot open " << config.bam_file << (sf ? " index (.bai/.csi next to the BAM path as given; symlinks need their own index)" : "") << "\n";
+            if (idx) hts_idx_destroy(idx);
+            if (sf) sam_close(sf);
+            return 1;
+        }
+        hts_idx_destroy(idx);
+        sam_close(sf);
+    }
+
+    if(config.consensus_mask_ends>0&&!config.pair_ends) {
+        std::cerr<<"Error: consensus masking requires explicit --pair-ends; it does not implicitly change classification\n";return 1;
+    }
+    if(config.write_consensus_table&&config.consensus_min_depth==0&&!config.consensus_channel_all) {
+        std::cerr<<"Error: --write-consensus-table requires an explicit --consensus-min-depth or --consensus-channel all policy\n";return 1;
+    }
     // Validate library type
     if (config.library_type != "ds" && config.library_type != "ss") {
         std::cerr << "Error: --library-type must be 'ds' or 'ss'\n";
@@ -254,6 +341,8 @@ int run_deconvolver(int argc, char** argv) {
     dc_config.min_baseq = config.min_baseq;
     dc_config.max_position = config.damage_positions;
     dc_config.threads = config.threads;
+    dc_config.refine_fit = config.fix_damage_fit;
+    dc_config.pair_ends = config.pair_ends;
 
     if (!compute_damage_analysis(config.bam_file, analysis, err, dc_config, &contig_filter)) {
         log.error("Failed to compute damage profile: " + err);
@@ -332,8 +421,27 @@ int run_deconvolver(int argc, char** argv) {
         deconv_config.auto_estimate_params = config.auto_estimate_params;
         deconv_config.prior_ancient = config.prior_ancient;
         deconv_config.write_position_stats = config.write_position_stats;
-        deconv_config.write_read_classifications = config.write_modern_bam;
+        deconv_config.write_read_classifications = config.write_modern_bam || config.write_read_pools;
         deconv_config.p_modern_hard = config.modern_bam_threshold;
+        deconv_config.p_ancient_hard = config.ancient_bam_threshold;
+        deconv_config.strict_channels = config.strict_channels;
+        deconv_config.consensus_min_depth = config.consensus_min_depth;
+        deconv_config.consensus_channel_all = config.consensus_channel_all;
+        deconv_config.no_harmonize = config.no_harmonize;
+        deconv_config.consensus_mask_ends = config.consensus_mask_ends;
+        deconv_config.write_consensus_table = config.write_consensus_table;
+        deconv_config.divergence = config.divergence;
+        deconv_config.shared_background = config.shared_background;
+        deconv_config.leave_one_site_out = config.leave_one_site_out;
+        deconv_config.em_unweighted = config.em_unweighted;
+        deconv_config.fixed_damage = config.fixed_damage;
+        deconv_config.fix_damage_refit = config.fix_damage_refit;
+        deconv_config.fix_damage_fit = config.fix_damage_fit;
+        deconv_config.fix_classifier_strand = config.fix_classifier_strand;
+        deconv_config.pair_molecule = config.pair_molecule;
+        deconv_config.pair_ends = config.pair_ends;
+        deconv_config.loo_prior_fallback = config.loo_prior_fallback;
+        deconv_config.report_loglik = config.report_loglik;
 
         #pragma omp for schedule(dynamic, 50)
         for (size_t ci = 0; ci < contigs.size(); ci++) {
@@ -351,49 +459,89 @@ int run_deconvolver(int argc, char** argv) {
         sam_close(t_sf);
     }
 
-    // Write modern reads BAM (second pass)
-    if (config.write_modern_bam) {
-        log.info("Writing modern reads BAM (p_ancient <= " +
-                 std::to_string(config.modern_bam_threshold) + ")...");
-
-        std::unordered_set<std::string> modern_qnames;
-        for (size_t ci = 0; ci < results.size(); ci++)
-            for (const auto& qn : results[ci].deconv.modern_read_names)
-                modern_qnames.insert(qn);
-
-        log.info("Modern read qnames collected: " + std::to_string(modern_qnames.size()));
+    // Write read pools (second pass over the input): modern_reads.bam (p_ancient <= modern threshold) with
+    // --write-modern-bam or --write-read-pools; ancient_reads.bam (p_ancient >= ancient threshold) with --write-read-pools.
+    // A name classified on any processed contig selects all of that read's records.
+    if (config.write_modern_bam || config.write_read_pools) {
+        std::unordered_set<std::string> modern_qnames, ancient_qnames;
+        for (size_t ci = 0; ci < results.size(); ci++) {
+            for (const auto& qn : results[ci].deconv.modern_read_names) modern_qnames.insert(qn);
+            for (const auto& qn : results[ci].deconv.ancient_read_names) ancient_qnames.insert(qn);
+        }
+        log.info("Read pools: modern (p_ancient <= " + std::to_string(config.modern_bam_threshold) + ") " +
+                 std::to_string(modern_qnames.size()) + " names, ancient (p_ancient >= " +
+                 std::to_string(config.ancient_bam_threshold) + ") " + std::to_string(ancient_qnames.size()) + " names");
 
         samFile* in_sf  = sam_open(config.bam_file.c_str(), "r");
         bam_hdr_t* in_hdr = sam_hdr_read(in_sf);
-        std::string out_bam_path = config.output_dir + "/modern_reads.bam";
-        samFile* out_sf = sam_open(out_bam_path.c_str(), "wb");
-        sam_hdr_write(out_sf, in_hdr);
-
+        samFile* mod_sf = sam_open((config.output_dir + "/modern_reads.bam").c_str(), "wb");
+        samFile* anc_sf = config.write_read_pools ? sam_open((config.output_dir + "/ancient_reads.bam").c_str(), "wb") : nullptr;
+        if (sam_hdr_write(mod_sf, in_hdr) < 0 || (anc_sf && sam_hdr_write(anc_sf, in_hdr) < 0)) {
+            std::cerr << "Error: cannot write read pool BAMs in " << config.output_dir << "\n";
+            return 1;
+        }
         bam1_t* b2 = bam_init1();
-        size_t written = 0;
+        size_t n_mod = 0, n_anc = 0;
         while (sam_read1(in_sf, in_hdr, b2) >= 0) {
-            if (modern_qnames.count(std::string(bam_get_qname(b2)))) {
-                sam_write1(out_sf, in_hdr, b2);
-                written++;
+            const std::string qn(bam_get_qname(b2));
+            if (modern_qnames.count(qn)) {
+                if(sam_write1(mod_sf,in_hdr,b2)<0) {
+                    std::cerr<<"Error: cannot write modern read pool\n";return 1;
+                }
+                n_mod++;
+            } else if (anc_sf && ancient_qnames.count(qn)) {
+                if(sam_write1(anc_sf,in_hdr,b2)<0) {
+                    std::cerr<<"Error: cannot write ancient read pool\n";return 1;
+                }
+                n_anc++;
             }
         }
         bam_destroy1(b2);
         bam_hdr_destroy(in_hdr);
         sam_close(in_sf);
-        sam_close(out_sf);
-
-        log.metric("Modern reads written to BAM", (int)written);
-        log.info("Output: " + out_bam_path);
+        sam_close(mod_sf);
+        if (anc_sf) sam_close(anc_sf);
+        log.metric("Modern pool records written", (int)n_mod);
+        if (config.write_read_pools) log.metric("Ancient pool records written", (int)n_anc);
     }
 
     // Write results
     std::ofstream ancient_out(config.output_dir + "/ancient_consensus.fa");
     std::ofstream modern_out(config.output_dir + "/modern_consensus.fa");
     std::ofstream stats_out(config.output_dir + "/deconvolution_stats.tsv");
+    std::ofstream all_out,policy_out,harmonization_out;
+    std::ofstream consensus_table_out;
+    if(config.write_consensus_table) {
+        consensus_table_out.open(config.output_dir+"/consensus_table.tsv");
+        if(!consensus_table_out){std::cerr<<"Error: cannot write consensus_table.tsv\n";return 1;}
+        write_consensus_table_header(consensus_table_out);
+        consensus_table_out<<"# min_depth="<<(config.consensus_min_depth>0?config.consensus_min_depth:3)
+            <<" min_baseq="<<config.min_baseq<<" ancient_threshold="<<config.ancient_bam_threshold
+            <<" modern_threshold="<<config.modern_bam_threshold<<" mask_K="<<config.consensus_mask_ends<<"\n";
+        if(!config.shared_background)consensus_table_out<<"# WARNING: ancient/modern channel selection without shared background may be genotype-dependent; all-library counts are separate\n";
+    }
+    std::ofstream mask_stats;
+    if(config.consensus_mask_ends>0) {
+        mask_stats.open(config.output_dir+"/consensus_mask_stats.tsv");
+        mask_stats<<"contig\tmask_K\tmasked_only_positions\n";
+    }
+    if(config.no_harmonize) {
+        harmonization_out.open(config.output_dir+"/harmonization_skipped.tsv");
+        harmonization_out<<"contig\tpos\tancient_base\tmodern_base\n";
+    }
+    if(config.consensus_channel_all)all_out.open(config.output_dir+"/all_consensus.fa");
+    if(config.consensus_min_depth>0||config.consensus_channel_all) {
+        policy_out.open(config.output_dir+"/consensus_policy.tsv");
+        policy_out<<"# confidence-conditioned channel depth; all-library votes unweighted; no fallback\n";
+        if(!config.shared_background)policy_out<<"# WARNING: channel selection without shared background can be genotype-dependent\n";
+        policy_out<<"contig\tmin_molecule_depth\tancient_N\tmodern_N\tall_N\tall_enabled\n";
+    }
 
     std::ofstream pos_stats_out, mask_out;
     if (config.write_position_stats) {
         pos_stats_out.open(config.output_dir + "/position_stats.tsv");
+        if(config.consensus_min_depth>0||config.consensus_channel_all)
+            pos_stats_out<<"# C1 majority calls: genotype posteriors unavailable (NaN); depths are weighted eligible support\n";
         pos_stats_out << "contig\tpos\tancient_base\tmodern_base\t"
                          "post_anc\tpost_mod\teff_depth_anc\teff_depth_mod\t"
                          "p_diff\tflags\n";
@@ -405,7 +553,11 @@ int run_deconvolver(int argc, char** argv) {
               << "positions_both\tpositions_ancient_only\tpositions_modern_only\t"
               << "ancient_modern_diffs\tancient_ct_corr\tancient_ga_corr\t"
               << "f_undamaged\tf_damaged\tf_undamaged_se\tf_undamaged_ci_lower\tf_undamaged_ci_upper\t"
-              << "f_expected\tf_observed\tf_undamaged_moment\n";
+              << "f_expected\tf_observed\tf_undamaged_moment";
+    if(config.pair_ends)stats_out << "\tmerged_molecules\tpair_molecules\tsingle_molecules\t"
+        "merged_ancient\tpair_ancient\tsingle_ancient\tmerged_modern\tpair_modern\tsingle_modern\t"
+        "dropped_alignment_records\tsingle_nolen_ancient\tsingle_nolen_modern\tsingle_nolen_ambiguous";
+    stats_out << "\n";
 
     size_t total_ancient = 0, total_modern = 0, total_diffs = 0;
     size_t total_ct_corr = 0, total_ga_corr = 0;
@@ -451,6 +603,17 @@ int run_deconvolver(int argc, char** argv) {
         }
 
         // Write stats
+        if(config.write_consensus_table)for(const auto& row:dr.consensus_table)write_consensus_table_row(consensus_table_out,name,row);
+        if(config.consensus_mask_ends>0)mask_stats<<name<<"\t"<<config.consensus_mask_ends<<"\t"<<dr.consensus_masked_only<<"\n";
+        if(config.no_harmonize)for(const auto&s:dr.harmonization_skipped)
+            harmonization_out<<name<<"\t"<<s.pos+1<<"\t"<<s.ancient<<"\t"<<s.modern<<"\n";
+        if(config.consensus_channel_all) {
+            all_out<<">"<<name<<"\n";
+            for(size_t i=0;i<dr.all_consensus.size();i+=80)all_out<<dr.all_consensus.substr(i,80)<<"\n";
+        }
+        if(config.consensus_min_depth>0||config.consensus_channel_all)
+            policy_out<<name<<"\t"<<(config.consensus_min_depth>0?config.consensus_min_depth:3)<<"\t"
+                <<dr.consensus_n[0]<<"\t"<<dr.consensus_n[1]<<"\t"<<dr.consensus_n[2]<<"\t"<<config.consensus_channel_all<<"\n";
         stats_out << name << "\t" << contigs[ci].sequence.length() << "\t"
                   << dr.total_reads << "\t" << dr.ancient_reads_hard << "\t"
                   << dr.modern_reads_hard << "\t"
@@ -462,7 +625,15 @@ int run_deconvolver(int argc, char** argv) {
                   << dr.f_undamaged << "\t" << dr.f_damaged << "\t" << dr.f_undamaged_se << "\t"
                   << dr.f_undamaged_ci_lower << "\t" << dr.f_undamaged_ci_upper << "\t"
                   << dr.f_expected_detection << "\t" << dr.f_observed_detection << "\t"
-                  << dr.f_undamaged_moment << "\n";
+                  << dr.f_undamaged_moment;
+        if(config.pair_ends) {
+            for(auto n:dr.route_molecules)stats_out<<"\t"<<n;
+            for(auto n:dr.route_ancient)stats_out<<"\t"<<n;
+            for(auto n:dr.route_modern)stats_out<<"\t"<<n;
+            stats_out<<"\t"<<dr.dropped_placements;
+            for(auto n:dr.single_nolen)stats_out<<"\t"<<n;
+        }
+        stats_out<<"\n";
 
         total_ancient += dr.ancient_reads_hard;
         total_modern += dr.modern_reads_hard;

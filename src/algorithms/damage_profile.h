@@ -46,6 +46,8 @@ struct DamageComputeConfig {
   int min_mapq = 30;          // Minimum mapping quality
   int min_baseq = 20;         // Minimum base quality
   int threads = 1;            // Number of threads
+  bool refine_fit = false;    // opt-in continuous numerical refinement, fixed concentration100
+  bool pair_ends = false;     // true molecule ends, coordinate-sorted BAM required
 };
 
 // Per-position damage statistics with confidence intervals
@@ -145,6 +147,7 @@ DamageModelResult fit_damage_model(const std::vector<uint64_t> &n_5p,
                                    const std::vector<uint64_t> &k_5p,
                                    const std::vector<uint64_t> &n_3p,
                                    const std::vector<uint64_t> &k_3p,
-                                   double prior_ancient = 0.5);
+                                   double prior_ancient = 0.5,
+                                   bool refine_fit = false);
 
 } // namespace amber
