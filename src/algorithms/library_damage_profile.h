@@ -1,4 +1,9 @@
 #pragma once
+#include <memory>
+#include <array>
+#include <vector>
+namespace amber { struct DeconvolutionResult; }
+namespace amber::genotypes { struct Crossfit; }
 #include "../util/sha256.h"
 #include "damage_profile.h"
 #include "sequence_utils.h"
@@ -22,12 +27,29 @@ struct Context {
   std::string library, sample, reference_sha, source_bam_sha, pool_sha;
   std::map<std::string, std::string> filters;
 };
+struct G1Batch {
+  std::array<fs::path,2> directories;
+  std::array<std::string,2> pool_sha;
+  std::array<std::vector<std::shared_ptr<DeconvolutionResult>>,2> results;
+  uint64_t seed=0;
+  std::string library;
+};
 struct Request {
   Context context;
   fs::path input;
-  std::string expected_sha;
+  std::string expected_sha, training_pool_sha;
   bool write = false;
+  bool genotype_evidence = false;
+  bool genotype_mixed = false;
+  double genotype_minor = .2;
+  uint64_t genotype_mixed_depth = 5;
   const DamageAnalysis *shared_model = nullptr;
+  // Primary calibration is reused verbatim by sensitivity and G7 workers.
+  mutable std::shared_ptr<genotypes::Crossfit> genotype_fit;
+  mutable fs::path genotype_artifacts;
+  std::shared_ptr<G1Batch> batch;
+  int batch_half=-1;
+  bool serial_calibration=false;
 };
 inline std::string hash(const std::string &s) {
   if (s.size() != 64 || !std::all_of(s.begin(), s.end(), [](unsigned char c) {
@@ -116,9 +138,14 @@ inline void valid_curve(const DamageCurveParams &c) {
     throw std::runtime_error("invalid damage curve range");
 }
 inline void write(const fs::path &path, const Context &context,
-                  const DamageAnalysis &a) {
+                  const DamageAnalysis &a, bool exact_counts=false) {
   auto values = metadata(context);
   const auto &m = a.global_model;
+  if(exact_counts && !a.per_contig_model.empty()) {
+    values["schema"]="AMBER_library_damage_v2";
+    size_t count=0;for(const auto& item:a.per_contig_model)count+=item.second.stats_5p.size();
+    values["exact_count_rows"]=std::to_string(count);
+  }
   values["library_type"] = a.library_type;
   values["calibrated_error_rate"] = number(a.calibrated_error_rate);
   values["error_rate_se"] = number(a.error_rate_se);
@@ -173,6 +200,17 @@ inline void write(const fs::path &path, const Context &context,
           << p.a_to_g << '\t' << p.g_to_a << '\t' << p.t_to_c << '\t' << p.total
           << '\t' << p.countA << '\t' << p.countC << '\t' << p.countG << '\t'
           << p.countT << '\n';
+  if(exact_counts && !a.per_contig_model.empty()) {
+    for(const auto& name:contigs) {
+      const auto& model=a.per_contig_model.at(name);
+      if(model.stats_5p.size()!=model.stats_3p.size())throw std::runtime_error("inconsistent exact strand counts");
+      for(size_t i=0;i<model.stats_5p.size();++i) {
+        const auto& x=model.stats_5p[i];const auto& y=model.stats_3p[i];
+        if(x.position!=int(i+1)||y.position!=x.position)throw std::runtime_error("unordered exact strand counts");
+        out<<"counts\t"<<hex(name)<<'\t'<<x.position<<'\t'<<x.n_opportunities<<'\t'<<x.n_mismatches<<'\t'<<y.n_opportunities<<'\t'<<y.n_mismatches<<'\n';
+      }
+    }
+  }
   out << "end\t1\n";
   out.close();
   auto digest = sha256_file(path.string());
@@ -228,6 +266,13 @@ inline DamageAnalysis load(const fs::path &path,
       stats.push_back(p);
       continue;
     }
+    if(!f.empty()&&f[0]=="counts") {
+      if(f.size()!=7)throw std::runtime_error("invalid exact count record");
+      auto name=unhex(f[1]);auto pos=integer(f[2]);auto& model=a.per_contig_model[name];
+      if(pos!=model.stats_5p.size()+1)throw std::runtime_error("duplicate/unordered exact counts");
+      for(int end=0;end<2;++end){PositionDamageStats p;p.position=pos;p.n_opportunities=integer(f[3+2*end]);p.n_mismatches=integer(f[4+2*end]);if(p.n_mismatches>p.n_opportunities)throw std::runtime_error("exact mismatch count exceeds opportunities");(end?model.stats_3p:model.stats_5p).push_back(p);}
+      continue;
+    }
     if (!f.empty() && f[0] == "entry") {
       if (f.size() != 12)
         throw std::runtime_error("invalid raw profile entry");
@@ -263,7 +308,9 @@ inline DamageAnalysis load(const fs::path &path,
     values.erase(it);
     return v;
   };
-  const auto required = metadata(expected);
+  const auto schema=take("schema");
+  if(schema!="AMBER_library_damage_v1"&&schema!="AMBER_library_damage_v2")throw std::runtime_error("unsupported damage profile schema");
+  auto required = metadata(expected);required.erase("schema");
   for (const auto &[key, value] : required)
     if (take(key) != value)
       throw std::runtime_error("damage-profile provenance mismatch: " + key +
@@ -311,6 +358,18 @@ inline DamageAnalysis load(const fs::path &path,
     entries += rows.size();
   if (integer(take("entry_count")) != entries)
     throw std::runtime_error("profile entry count mismatch");
+  if(schema=="AMBER_library_damage_v2") {
+    if(m.stats_3p.size()!=m.stats_5p.size())throw std::runtime_error("inconsistent endpoint statistics");
+    size_t count=0;std::vector<uint64_t> n5(m.stats_5p.size()),k5(n5.size()),n3(n5.size()),k3(n5.size());
+    if(a.per_contig_model.size()!=a.profile.per_contig.size())throw std::runtime_error("missing per-contig exact counts");
+    for(const auto& [name,model]:a.per_contig_model) {
+      if(!a.profile.per_contig.count(name)||model.stats_5p.size()!=n5.size()||model.stats_3p.size()!=n5.size())throw std::runtime_error("exact count coordinates differ");
+      count+=model.stats_5p.size();
+      for(size_t i=0;i<n5.size();++i){auto add=[](uint64_t& target,uint64_t value){if(value>UINT64_MAX-target)throw std::runtime_error("exact count overflow");target+=value;};add(n5[i],model.stats_5p[i].n_opportunities);add(k5[i],model.stats_5p[i].n_mismatches);add(n3[i],model.stats_3p[i].n_opportunities);add(k3[i],model.stats_3p[i].n_mismatches);}
+    }
+    if(integer(take("exact_count_rows"))!=count)throw std::runtime_error("exact count row mismatch");
+    for(size_t i=0;i<n5.size();++i)if(n5[i]!=m.stats_5p[i].n_opportunities||k5[i]!=m.stats_5p[i].n_mismatches||n3[i]!=m.stats_3p[i].n_opportunities||k3[i]!=m.stats_3p[i].n_mismatches)throw std::runtime_error("global/per-contig exact counts disagree");
+  } else if(!a.per_contig_model.empty())throw std::runtime_error("v1 cannot carry v2 counts");
   if (!values.empty())
     throw std::runtime_error("unknown damage profile key: " +
                              values.begin()->first);

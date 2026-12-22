@@ -1,6 +1,8 @@
 #pragma once
 
 #include <vector>
+#include <array>
+#include "damage_profile.h"
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -46,6 +48,78 @@ inline double phred_to_error_prob(uint8_t baseq) {
 inline double damage_rate_at_distance(int dist_from_end, double amplitude, double lambda, double baseline) {
     double rate = amplitude * std::exp(-lambda * (dist_from_end - 1)) + baseline;
     return std::max(0.001, std::min(0.999, rate));
+}
+
+inline bool genotype_background_ok(const DamageModelResult& m, bool five) {
+    return five ? m.genotype_background_ok_5p : m.genotype_background_ok_3p;
+}
+inline double genotype_background(const DamageModelResult& m, bool five) {
+    return five ? m.genotype_background_5p : m.genotype_background_3p;
+}
+inline bool genotype_uses_exact_rate(const DamageModelResult& model,
+                                     bool five_prime, int rank) {
+    // A sparse reverse-class background invalidates the entire end's exact
+    // and tail calibration. Use that end's fitted curve, never an exact rank
+    // minus an unsupported background estimate (recorded in the rate policy).
+    const auto& stats = five_prime ? model.stats_5p : model.stats_3p;
+    return model.genotype_exact_rank_rates && genotype_background_ok(model,five_prime) &&
+        rank >= 1 && rank <= genotype_exact_ranks && size_t(rank) <= stats.size() &&
+        stats[rank - 1].n_opportunities >= genotype_exact_rank_min_n;
+}
+inline bool genotype_uses_tail(const DamageModelResult& model, bool five) {
+    const auto& s=five?model.stats_5p:model.stats_3p;
+    if(!model.genotype_exact_rank_rates || !genotype_background_ok(model,five) || s.size()<25)return false;
+    uint64_t n=0;
+    for(size_t i=15;i<25;++i) {
+        if(s[i].n_opportunities<genotype_exact_rank_min_n)return false;
+        n+=s[i].n_opportunities;
+    }
+    return n>=genotype_exact_rank_min_n;
+}
+inline double genotype_damage_rate(const DamageModelResult& model,
+                                    bool five_prime, int rank) {
+    const auto& stats = five_prime ? model.stats_5p : model.stats_3p;
+    const double b=genotype_background(model,five_prime);
+    if (genotype_uses_exact_rate(model, five_prime, rank)) {
+        const auto& s = stats[rank - 1];
+        return std::max(double(s.n_mismatches) / double(s.n_opportunities)-b,.001);
+    }
+    if(rank>15 && genotype_uses_tail(model,five_prime)) {
+        double rate=0;
+        for(size_t i=15;i<25;++i)rate+=std::max(double(stats[i].n_mismatches)/stats[i].n_opportunities-b,.001);
+        return rate/10;
+    }
+    const auto& curve = five_prime ? model.curve_5p : model.curve_3p;
+    // The sparse tail remains flat: average the fitted curve over 16..25.
+    if(model.genotype_exact_rank_rates && rank>15) {
+        double rate=0;
+        for(int r=16;r<=25;++r)rate+=damage_rate_at_distance(r,curve.amplitude,curve.lambda,curve.baseline);
+        return rate/10;
+    }
+    return damage_rate_at_distance(rank, curve.amplitude, curve.lambda, curve.baseline);
+}
+
+// Four-genotype emission for the opt-in all-molecule likelihood caller.
+// Crossfit models use background-subtracted ranks 1..15 and one flat tail beyond rank 15.
+// Distances are already molecule-oriented; reverse complements the genomic
+// hypothesis and observation (R1 molecule orientation for paired units).
+inline std::array<double,4> genotype_emission_probabilities(
+    const DamageReadObs& obs,const DamageModelResult& model) {
+    const char* bases="ACGT";
+    auto complement=[](char b){return b=='A'?'T':b=='T'?'A':b=='C'?'G':'C';};
+    const char seen=obs.is_reverse?complement(obs.base):obs.base;
+    const double error=std::clamp(phred_to_error_prob(obs.baseq),1e-12,.999999);
+    const double d5=genotype_damage_rate(model,true,obs.dist_from_5p);
+    const double d3=genotype_damage_rate(model,false,obs.dist_from_3p);
+    std::array<double,4> result{};
+    for(int g=0;g<4;++g) {
+        const char truth=obs.is_reverse?complement(bases[g]):bases[g];
+        const double damage=truth=='C'?d5:truth=='G'?d3:0.0;
+        const char product=truth=='C'?'T':truth=='G'?'A':truth;
+        const auto sequencing=[&](char b){return seen==b?1-error:error/3.0;};
+        result[g]=(1-damage)*sequencing(truth)+damage*sequencing(product);
+    }
+    return result;
 }
 
 // Compute log likelihood ratio for C→T correction using per-read evidence

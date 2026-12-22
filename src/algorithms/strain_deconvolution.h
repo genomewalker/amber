@@ -1,7 +1,13 @@
+#include "interior_support.h"
+#include "evidence_read_filter.h"
 #pragma once
 #include "damage_refit_counts.h"
 #include "molecule_routes.h"
 #include "consensus_policy.h"
+#include "genotype_evidence.h"
+#include <fstream>
+#include <functional>
+#include "../util/phase_timer.h"
 
 // AMBER - Damage-Based Deconvolution
 // Separates damaged and undamaged read populations using DNA damage patterns.
@@ -69,6 +75,8 @@ struct DeconvolutionConfig {
     bool polish_ancient = true;      // Apply damage correction to ancient consensus
 
     // Quality filters
+    double min_zp = 0;
+    bool require_zp = false;
     int min_mapq = 30;
     int min_baseq = 20;
 
@@ -83,6 +91,11 @@ struct DeconvolutionConfig {
     int consensus_min_depth = 0;     // opt-in integer contributing-channel molecules; zero is legacy
     bool consensus_channel_all = false; // separately labelled unweighted library consensus
     bool no_harmonize = false;       // opt-in: no direct cross-channel copy
+    const DamageModelResult* genotype_model=nullptr;
+    genotypes::Policy genotype_policy;
+    std::string genotype_spool;
+    const genotypes::binary::Header* genotype_binary_header=nullptr;
+    uint32_t genotype_contig_index=0;
     int consensus_mask_ends = 0;     // consensus-only mask of true molecular endpoints
     bool write_consensus_table = false;
 
@@ -247,6 +260,8 @@ struct DeconvolutionResult {
     std::vector<HarmonizationSkip> harmonization_skipped;
     size_t consensus_masked_only=0;
     std::vector<ConsensusTableRow> consensus_table;
+    std::string genotype_spool,genotype_binary_spool;
+    std::string diagnostic_trace; // Per-contig diagnostics, merged in reference order.
     struct SiteWeight { int position; std::string name; double p_ancient; bool ancient,modern; };
     std::vector<SiteWeight> site_weight_trace;
     std::vector<std::pair<std::string,double>> classifier_trace;
@@ -699,7 +714,9 @@ inline DeconvolutionResult deconvolve_contig(
     const std::string& contig_name,
     samFile* sf, bam_hdr_t* hdr, hts_idx_t* idx,
     const DamageModelResult& damage_model,
-    const DeconvolutionConfig& config = DeconvolutionConfig()) {
+    const DeconvolutionConfig& config = DeconvolutionConfig(),
+    const std::vector<bam1_t*>* supplied_reads=nullptr,
+    const std::function<void(const std::vector<bam1_t*>&)>& fanout={}) {
 
     DeconvolutionResult result;
     if((config.consensus_min_depth>0||config.consensus_channel_all)&&config.leave_one_site_out&&(!config.use_full_likelihood||config.use_identity_model))
@@ -723,14 +740,16 @@ inline DeconvolutionResult deconvolve_contig(
         if(config.write_consensus_table) {
             result.consensus_table.reserve(len*(config.consensus_channel_all?3:2));
             const int depth=config.consensus_min_depth>0?config.consensus_min_depth:3;
-            for(int pos=0;pos<len;++pos)for(int ch=0;ch<(config.consensus_channel_all?3:2);++ch)
-                result.consensus_table.push_back(consensus_table_row({},pos,ch,'N',depth,-1,-1,false,!config.shared_background));
+            for(int pos=0;pos<len;++pos)for(int ch=0;ch<(config.consensus_channel_all?3:2);++ch){
+                auto row=consensus_table_row({},pos,ch,'N',depth,-1,-1,false,!config.shared_background);
+                if(config.genotype_model&&ch==2)row.posterior=.25;result.consensus_table.push_back(row);
+            }
         }
         return std::move(result);
     };
 
     int tid = bam_name2id(hdr, contig_name.c_str());
-    if (tid < 0) return finish_empty();
+    if (tid < 0) {if(fanout)fanout({});return finish_empty();}
 
     // Initial zone estimate from model (will be refined dynamically after read extraction)
     auto effective_zone = [](double amp, double lam, double base) -> int {
@@ -750,18 +769,24 @@ inline DeconvolutionResult deconvolve_contig(
     int damage_zone = std::max(zone_5p, zone_3p);
 
     // Fetch all reads
-    hts_itr_t* iter = sam_itr_queryi(idx, tid, 0, len);
-    if (!iter) return finish_empty();
-
     std::vector<bam1_t*> reads;
-    bam1_t* b = bam_init1();
-    while (sam_itr_next(sf, iter, b) >= 0) {
-        if (!config.pair_ends && b->core.qual < config.min_mapq) continue;
-        if (b->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP)) continue;
-        reads.push_back(bam_dup1(b));
+    {
+      timing::Phase phase("bam_read");
+      if(supplied_reads) {
+        for(auto* read:*supplied_reads)reads.push_back(bam_dup1(read));
+      } else {
+        hts_itr_t* iter = sam_itr_queryi(idx, tid, 0, len);
+        if (!iter) return finish_empty();
+        bam1_t* b = bam_init1();int status;
+        while ((status=sam_itr_next(sf, iter, b)) >= 0) {
+          if (!evidence_read_passes(b,config.min_mapq,config.pair_ends,config.min_zp,config.require_zp)) continue;
+          reads.push_back(bam_dup1(b));
+        }
+        bam_destroy1(b);hts_itr_destroy(iter);
+        if(status < -1)throw std::runtime_error("contig BAM read failed: "+contig_name);
+      }
     }
-    bam_destroy1(b);
-    hts_itr_destroy(iter);
+    if(fanout)fanout(reads);
 
     if (reads.empty()) return finish_empty();
 
@@ -776,6 +801,7 @@ inline DeconvolutionResult deconvolve_contig(
     }
 
     result.total_reads = reads.size();
+    timing::Phase ancient_modern_phase("ancient_modern_em");
 
     // =========================================================================
     // Step 1: Classify all reads AND pre-extract all base observations
@@ -1399,7 +1425,7 @@ inline DeconvolutionResult deconvolve_contig(
             double a = std::log(eta) + read_data[i].score.log_lik_comb_ancient, m = std::log(1.0 - eta) + read_data[i].score.log_lik_comb_modern;
             ll += std::max(a, m) + std::log1p(std::exp(-std::abs(a - m)));n++;
         }
-        fprintf(stderr, "LOGLIK\t%s\t%.6f\t%ld\t%.6f\n", contig_name.c_str(), ll, n, eta);
+        std::ostringstream trace; trace<<std::fixed<<std::setprecision(6)<<"LOGLIK\t"<<contig_name<<'\t'<<ll<<'\t'<<n<<'\t'<<eta<<'\n'; result.diagnostic_trace+=trace.str();
     }
 
     if (!all_p_ancient.empty()) {
@@ -1863,7 +1889,7 @@ inline DeconvolutionResult deconvolve_contig(
     }
 
     if (config.report_loglik && config.leave_one_site_out)
-        fprintf(stderr, "LOO\t%s\t%ld\t%ld\n", contig_name.c_str(), loo_votes, loo_fallback);
+        result.diagnostic_trace+="LOO\t"+contig_name+"\t"+std::to_string(loo_votes)+"\t"+std::to_string(loo_fallback)+"\n";
 
     // =========================================================================
     // Step 3: Polish ancient consensus (BF + interior veto + soft weights)
@@ -2057,6 +2083,7 @@ inline DeconvolutionResult deconvolve_contig(
                   << " positions from modern to ancient consensus\n";
     }
 
+    ancient_modern_phase.stop();
     if(config.consensus_min_depth>0 || config.consensus_channel_all) {
         // Remove exactly the classifier term supplied by this molecule at this
         // locus. Overlaps were suppressed before classification, so one active
@@ -2078,10 +2105,19 @@ inline DeconvolutionResult deconvolve_contig(
         if(config.capture_classifier_trace)result.consensus_support_trace.reserve(len);
         if(config.consensus_channel_all)result.all_consensus.assign(len,'N');
         if(config.write_consensus_table)result.consensus_table.reserve(len*(config.consensus_channel_all?3:2));
+        // Each contig owns its sinks; the outer OpenMP loop merges in reference order.
+        std::vector<char> genotype_spool_buffer(1<<20);
+        std::ofstream genotype_spool;
+        genotype_spool.rdbuf()->pubsetbuf(genotype_spool_buffer.data(),genotype_spool_buffer.size());
+        std::unique_ptr<genotypes::binary::Writer> genotype_binary;
+        if(config.genotype_binary_header){result.genotype_binary_spool=config.genotype_spool+".bin";genotype_binary=std::make_unique<genotypes::binary::Writer>(result.genotype_binary_spool,*config.genotype_binary_header);}
+        if(config.genotype_model){result.genotype_spool=config.genotype_spool;genotype_spool.open(config.genotype_spool);genotype_spool.exceptions(std::ios::failbit|std::ios::badbit);}
         std::vector<const ReadData*> active;size_t next=0;
         for(int pos=0;pos<len;++pos) {
+            timing::Phase evidence_phase("evidence_build");
             while(next<read_data.size()&&read_data[next].start_pos<=pos)active.push_back(&read_data[next++]);
             active.erase(std::remove_if(active.begin(),active.end(),[&](const ReadData* r){return r->end_pos<=pos;}),active.end());
+            genotypes::Evidence evidence;evidence.enabled=config.genotype_model!=nullptr;evidence.reference=sequence[pos];
             ConsensusSupport a,m,all;
             std::array<ConsensusTableSupport,3> detailed;
             for(const auto* r:active) {
@@ -2120,19 +2156,39 @@ inline DeconvolutionResult deconvolve_contig(
                     if(p<=config.p_modern_hard)detailed[1].add(kind,1-p,masked,zone);
                     if(config.consensus_channel_all)detailed[2].add(kind,1.0,masked,zone);
                 }
-                if(o.obs_idx<0||o.qual<config.min_baseq||!consensus_vote_allowed(*r,o))continue;
+                if(o.obs_idx<0||!evidence_base_passes("ACGT"[o.obs_idx],o.qual,config.min_baseq)||!consensus_vote_allowed(*r,o))continue;
                 if(p>=config.p_ancient_hard)a.add(o.obs_idx,p);
                 if(p<=config.p_modern_hard)m.add(o.obs_idx,1-p);
                 if(config.consensus_channel_all)all.add(o.obs_idx,1.0);
+                if(config.genotype_model) {
+                    const int query=query_at_reference(r->read,pos);
+                    const auto ranks=query_molecule_ranks(r->read,query);
+                    const bool interior=r->molecule.route!=MoleculeRoute::pair ? (query>=0&&interior_ranks(ranks.first,ranks.second)) : interior_ranks(o.dist_5p,o.dist_3p);
+                    DamageReadObs observation{"ACGT"[o.obs_idx],o.qual,o.dist_5p,o.dist_3p,r->read->core.l_qseq,molecule_orientation_reverse(*r,config.pair_ends)};
+                    const bool reverse=molecule_orientation_reverse(*r,config.pair_ends),unknown=r->molecule.route==MoleculeRoute::single;
+                    int end=interior?0:(o.dist_5p<=10?1:0)|(o.dist_3p<=10?2:0);if(!interior&&!end)end=3;
+                    int role=unknown?3:r->molecule.route==MoleculeRoute::pair?((r->read->core.flag&BAM_FREAD1)?1:2):0;
+                    uint8_t flags=o.obs_idx|(end<<2)|(reverse?16:0)|(role<<5)|(unknown?128:0);
+                    evidence.observations.push_back({genotypes::quantize(genotype_emission_probabilities(observation,*config.genotype_model)),1,o.obs_idx,interior,flags});
+                }
             }
             ancient[pos]=a.majority(min_depth);modern[pos]=m.majority(min_depth);
             if(config.consensus_channel_all)result.all_consensus[pos]=all.majority(min_depth);
+            genotypes::Site genotype;
+            evidence_phase.stop();
+            if(config.genotype_model){
+              genotype=genotypes::call_site(evidence,config.genotype_policy);result.all_consensus[pos]=genotype.base;
+              timing::Phase write_phase("evidence_write");
+              genotype_spool<<genotypes::extra(evidence,genotype)<<'\n';
+              if(genotype_binary)genotype_binary->append(genotypes::binary_row(config.genotype_contig_index,pos,evidence));
+            }
             if(config.write_consensus_table) {
                 const bool harmonize=(ancient[pos]=='T'&&modern[pos]=='C')||(ancient[pos]=='A'&&modern[pos]=='G');
                 for(int ch=0;ch<(config.consensus_channel_all?3:2);++ch) {
                     char call=ch==0?ancient[pos]:ch==1?modern[pos]:result.all_consensus[pos];
                     result.consensus_table.push_back(consensus_table_row(detailed[ch],pos,ch,call,min_depth,
                         zone_5p,zone_3p,ch<2&&harmonize,!config.shared_background));
+                    if(ch==2&&config.genotype_model)result.consensus_table.back().posterior=*std::max_element(genotype.full.posterior.begin(),genotype.full.posterior.end());
                 }
             }
             if(config.capture_classifier_trace)result.consensus_support_trace.push_back({
@@ -2144,6 +2200,7 @@ inline DeconvolutionResult deconvolve_contig(
                 result.position_stats.push_back({pos,ancient[pos],modern[pos],unavailable,unavailable,float(aw),float(mw),unavailable,0});
             }
         }
+        if(genotype_binary)genotype_binary->close();
         result.ancient_raw=ancient;result.ancient_consensus=std::move(ancient);
         result.modern_consensus=std::move(modern);
         result.consensus_n={};

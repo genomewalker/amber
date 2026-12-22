@@ -6,7 +6,17 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#ifdef AMBER_USE_OPENSSL_SHA256
+#include <openssl/evp.h>
+#include <memory>
+#endif
 namespace amber {
+inline bool accelerated_file_hash=true;
+struct FileHashMode {
+  bool previous;
+  explicit FileHashMode(bool enabled):previous(accelerated_file_hash){accelerated_file_hash=enabled;}
+  ~FileHashMode(){accelerated_file_hash=previous;}
+};
 // Streaming SHA-256 (FIPS 180-4); provenance only, no external
 // command/dependency.
 class Sha256 {
@@ -89,6 +99,18 @@ inline std::string sha256_file(const std::string &path) {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     throw std::runtime_error("cannot hash " + path);
+#ifdef AMBER_USE_OPENSSL_SHA256
+  if(accelerated_file_hash) {
+    std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> context(EVP_MD_CTX_new(),EVP_MD_CTX_free);
+    if(!context||EVP_DigestInit_ex(context.get(),EVP_sha256(),nullptr)!=1)throw std::runtime_error("SHA256 initialization failed");
+    std::array<char,65536> buffer;
+    while(in){in.read(buffer.data(),buffer.size());if(EVP_DigestUpdate(context.get(),buffer.data(),in.gcount())!=1)throw std::runtime_error("SHA256 update failed");}
+    if(!in.eof())throw std::runtime_error("hash read failed: "+path);
+    std::array<unsigned char,EVP_MAX_MD_SIZE> digest;unsigned int n=0;
+    if(EVP_DigestFinal_ex(context.get(),digest.data(),&n)!=1||n!=32)throw std::runtime_error("SHA256 finalization failed");
+    std::ostringstream out;out<<std::hex<<std::setfill('0');for(unsigned int i=0;i<n;++i)out<<std::setw(2)<<int(digest[i]);return out.str();
+  }
+#endif
   Sha256 h;
   std::array<char, 65536> b;
   while (in) {

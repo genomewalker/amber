@@ -1,6 +1,8 @@
 // AMBER - deconvolve.cpp
 // Deconvolution command: separates ancient and modern DNA populations
 
+#include "algorithms/genotype_crossfit.h"
+#include "algorithms/genotype_calibration.h"
 #include "algorithms/damage_likelihood.h"
 #include "algorithms/damage_profile.h"
 #include "algorithms/strain_deconvolution.h"
@@ -13,6 +15,8 @@
 #include <sstream>
 #include <iomanip>
 #include <vector>
+#include <numeric>
+#include <exception>
 #include <string>
 #include <filesystem>
 #include <cmath>
@@ -79,6 +83,10 @@ struct DeconvolveConfig {
     int consensus_min_depth = 0;
     bool consensus_channel_all = false;
     bool no_harmonize = false;
+    bool damage_genotype = false;
+    int genotype_folds = 10;
+    double genotype_posterior = .99;
+    std::string interior_veto="off";
     int consensus_mask_ends = 0;
     bool write_consensus_table = false;
     double divergence = 0.0;
@@ -245,6 +253,15 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             std::cerr<<"Error: posterior-only C1 calling is not implemented; use the declared strict-majority policy\n";return 1;
         } else if (arg == "--no-harmonize") {
             config.no_harmonize=true;
+        } else if (arg == "--interior-veto" && i+1<argc) {
+            config.interior_veto=argv[++i];
+            if(config.interior_veto!="off"&&config.interior_veto!="ta"&&config.interior_veto!="raw-ctga")throw std::runtime_error("invalid interior veto scope");
+        } else if (arg == "--damage-genotype") {
+            config.damage_genotype=true;
+        } else if (arg == "--genotype-folds"&&i+1<argc) {
+            {std::string value=argv[++i];size_t n=0;config.genotype_folds=std::stoi(value,&n);if(n!=value.size())throw std::runtime_error("invalid genotype folds");}
+        } else if (arg == "--genotype-posterior"&&i+1<argc) {
+            {std::string value=argv[++i];size_t n=0;config.genotype_posterior=std::stod(value,&n);if(n!=value.size())throw std::runtime_error("invalid genotype posterior");}
         } else if (arg == "--consensus-mask-ends"&&i+1<argc) {
             config.consensus_mask_ends=std::stoi(argv[++i]);
             if(config.consensus_mask_ends<0){std::cerr<<"Error: consensus mask must be >=0\n";return 1;}
@@ -301,6 +318,13 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         sam_close(sf);
     }
 
+    if(config.interior_veto!="off"&&!config.damage_genotype)throw std::runtime_error("interior veto requires --damage-genotype");
+    if(!config.damage_genotype)for(int i=1;i<argc;++i)if(std::string(argv[i])=="--genotype-folds"||std::string(argv[i])=="--genotype-posterior")throw std::runtime_error("genotype options require --damage-genotype");
+    if(config.damage_genotype && (!profile_request || !config.pair_ends || !config.fixed_damage ||
+       !config.consensus_channel_all || config.consensus_min_depth<3 || config.consensus_mask_ends>0 ||
+       !std::isfinite(config.genotype_posterior) || config.genotype_posterior<.99 || config.genotype_posterior>1 ||
+       config.genotype_folds<2 || config.genotype_folds>100 || config.library_type!="ds"))
+        throw std::runtime_error("--damage-genotype requires assignment mode, --pair-ends, --fixed-damage, ds library, all channel, depth >=3, posterior >=.99, folds 2..100 and no positive end mask");
     if(config.consensus_mask_ends>0&&!config.pair_ends) {
         std::cerr<<"Error: consensus masking requires explicit --pair-ends; it does not implicitly change classification\n";return 1;
     }
@@ -339,6 +363,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
     log.info("Loaded " + std::to_string(contigs.size()) + " contigs");
 
     // Compute damage profile from BAM
+    timing::Phase damage_phase("damage_profile");
     DamageAnalysis analysis;
     std::string err;
 
@@ -350,6 +375,11 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
     dc_config.threads = config.threads;
     dc_config.refine_fit = config.fix_damage_fit;
     dc_config.pair_ends = config.pair_ends;
+    dc_config.genotype_extraction = config.damage_genotype;
+    if(config.damage_genotype && profile_request) {
+        dc_config.min_zp = std::stod(profile_request->context.filters.at("min_zp"));
+        dc_config.require_zp = true;
+    }
 
     if(profile_request) {
         profiles::Context context=profile_request->context;
@@ -357,6 +387,10 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             throw std::runtime_error("profile reference or filtered pool changed before fitting");
         context.filters["min_mapq"]=std::to_string(config.min_mapq);context.filters["min_baseq"]=std::to_string(config.min_baseq);
         context.filters["min_length"]=std::to_string(config.min_length);context.filters["damage_positions"]=std::to_string(config.damage_positions);
+        if(config.damage_genotype) {
+            context.filters["genotype_read_filter"]=evidence_filter_identity;
+            context.filters["genotype_missing_zp"]=dc_config.require_zp?"reject":"accept";
+        }
         context.filters["pair_ends"]=std::to_string(config.pair_ends);context.filters["refine_fit"]=std::to_string(config.fix_damage_fit);context.filters["library_type"]=config.library_type;
         const bool loaded=!profile_request->input.empty();
         if((loaded||profile_request->write)&&!config.fixed_damage)throw std::runtime_error("bound/written library profiles require explicit --fixed-damage");
@@ -370,7 +404,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             profiles::validate_md(config.bam_file,refs,config.use_identity_model);
             if(!compute_damage_analysis(config.bam_file,analysis,err,dc_config,&contig_filter))throw std::runtime_error("damage estimation failed: "+err);
         }
-        if(profile_request->write)profiles::write(std::filesystem::path(config.output_dir)/"library_damage_profile.tsv",context,analysis);
+        if(profile_request->write)profiles::write(std::filesystem::path(config.output_dir)/"library_damage_profile.tsv",context,analysis,config.damage_genotype);
         std::ofstream origin(std::filesystem::path(config.output_dir)/"model_origin.tsv");origin.exceptions(std::ios::badbit|std::ios::failbit);
         origin<<"origin\t"<<(profile_request->shared_model?"shared_primary:conditional_on_shared_estimation":loaded?"loaded:"+profile_request->expected_sha:"estimated")<<"\nlibrary\t"<<context.library<<"\nsample\t"<<context.sample<<"\nfiltered_pool_sha256\t"<<context.pool_sha<<'\n';origin.close();
     } else if (!compute_damage_analysis(config.bam_file, analysis, err, dc_config, &contig_filter)) {
@@ -378,6 +412,64 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         return 1;
     }
 
+    damage_phase.stop();
+    genotypes::Crossfit genotype_fit;
+    std::string genotype_rate_policy_sha;
+    if(config.damage_genotype) {
+        std::set<std::string> names;for(const auto& c:contigs)names.insert(c.id);
+        if(profile_request->genotype_fit) {
+            genotype_fit=*profile_request->genotype_fit;
+            for(const auto* name:{"genotype_folds.tsv","genotype_training_counts.tsv","genotype_models.tsv","genotype_rank_rates.tsv","genotype_excluded_sites.tsv"})
+                std::filesystem::copy_file(profile_request->genotype_artifacts/name,std::filesystem::path(config.output_dir)/name,std::filesystem::copy_options::overwrite_existing);
+        } else {
+            const auto seed_dir=std::filesystem::path(config.output_dir)/"genotype_seed";
+            std::filesystem::create_directories(seed_dir);
+            timing::Phase seed_phase("fold_fit");
+            const auto seed=genotypes::crossfit(analysis,names,config.genotype_folds,config.fix_damage_fit,seed_dir);
+            seed_phase.stop();
+            const genotypes::Policy policy{config.consensus_min_depth,config.genotype_posterior,profile_request->genotype_mixed,profile_request->genotype_mixed_depth,profile_request->genotype_minor,config.interior_veto};
+            auto calibration=genotypes::extract_calibration(config.bam_file,seed,policy,dc_config,contig_filter,config.output_dir,!profile_request->serial_calibration);
+            timing::Phase fold_phase("fold_fit");
+            genotype_fit=genotypes::crossfit(calibration,names,config.genotype_folds,config.fix_damage_fit,config.output_dir);
+            profile_request->genotype_fit=std::make_shared<genotypes::Crossfit>(genotype_fit);
+            profile_request->genotype_artifacts=std::filesystem::absolute(config.output_dir);
+        }
+        const auto rate_sha=sha256_file((std::filesystem::path(config.output_dir)/"genotype_rank_rates.tsv").string());
+        std::ostringstream rate_policy;
+        rate_policy << std::setprecision(17) << "AMBER_genotype_background_rank25_v2\nmax_exact_rank\t" << genotype_exact_ranks
+          << "\nfilter_identity\t" << evidence_filter_identity
+          << "\nmin_zp\t" << dc_config.min_zp << "\nmissing_zp\t" << (dc_config.require_zp?"reject":"accept")
+          << "\nmin_mapq\t" << config.min_mapq << "\nmin_baseq\t" << config.min_baseq
+          << "\nmin_length\t" << config.min_length << "\npair_ends\t" << config.pair_ends
+          << "\nbackground_fallback_scope\twhole_end_curve_if_background_n_lt_1000"
+          << "\nmin_exact_n\t" << genotype_exact_rank_min_n
+          << "\nexclusion_policy\tfrozen_seed_ACGT_changed_or_G5_mixed_keep_N_v2"
+          << "\nexcluded_sites_sha256\t" << sha256_file((std::filesystem::path(config.output_dir)/"genotype_excluded_sites.tsv").string())
+          << "\nrank_rates_sha256\t" << rate_sha
+          << "\nmodels_sha256\t" << sha256_file((std::filesystem::path(config.output_dir)/"genotype_models.tsv").string())
+          << "\nfolds\t" << config.genotype_folds << "\nmin_depth\t" << config.consensus_min_depth
+          << "\nmin_posterior\t" << config.genotype_posterior << "\ninterior_veto\t" << config.interior_veto
+          << "\nmixed\t" << profile_request->genotype_mixed << "\nmixed_depth\t" << profile_request->genotype_mixed_depth
+          << "\nminor\t" << profile_request->genotype_minor << '\n';
+        genotype_rate_policy_sha=sha256_text(rate_policy.str());
+        std::filesystem::create_directories(std::filesystem::path(config.output_dir)/"genotype_spool");
+        std::ofstream provenance(std::filesystem::path(config.output_dir)/"genotype_provenance.tsv");provenance.exceptions(std::ios::badbit|std::ios::failbit);
+        provenance<<"library\t"<<profile_request->context.library<<"\nsample\t"<<profile_request->context.sample
+          <<"\nrank_rate_policy_sha256\t"<<genotype_rate_policy_sha<<'\n'<<rate_policy.str()
+          <<"\nsource_bam_sha256\t"<<profile_request->context.source_bam_sha<<"\nreference_sha256\t"<<profile_request->context.reference_sha
+          <<"\ntraining_pool_sha256\t"<<(profile_request->training_pool_sha.empty()?profile_request->context.pool_sha:profile_request->training_pool_sha)
+          <<"\nheldout_training_counts_sha256\t"<<sha256_file((std::filesystem::path(config.output_dir)/"genotype_training_counts.tsv").string())<<"\nprofile_origin\t"<<(profile_request->shared_model?"shared_primary_contig_holdout":profile_request->input.empty()?"estimated_exact_counts":profile_request->expected_sha)<<"\n";
+        provenance.close();
+    }
+    genotypes::binary::Header genotype_header;
+    const bool capture_genotype=config.damage_genotype && profile_request->genotype_evidence;
+    if(capture_genotype){
+      genotype_header.reference_sha=profile_request->context.reference_sha;genotype_header.bam_sha=profile_request->context.pool_sha;
+      genotype_header.provenance="library="+profile_request->context.library+";sample="+profile_request->context.sample+";source_bam="+profile_request->context.source_bam_sha+";min_zp="+profile_request->context.filters.at("min_zp");
+      genotype_header.provenance+=";rank_rate_policy_sha256="+genotype_rate_policy_sha;
+      genotype_header.policy={config.consensus_min_depth,config.genotype_posterior,profile_request->genotype_mixed,profile_request->genotype_mixed_depth,profile_request->genotype_minor,config.interior_veto};
+      for(const auto& c:contigs)genotype_header.contigs.push_back({c.id,c.sequence.size()});
+    }
     // Fit global Bayesian model
     const auto& gm = analysis.global_model;
 
@@ -413,11 +505,19 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         std::string contig_name;
     };
     std::vector<DeconvContigResult> results(contigs.size());
+    std::vector<std::exception_ptr> contig_errors(contigs.size());
+    const auto batch=profile_request?profile_request->batch:nullptr;
+    const int batch_half=profile_request?profile_request->batch_half:-1;
+    if(batch && batch_half<0)for(auto& halves:batch->results)halves.resize(contigs.size());
 
     // Initialize output names
     for (size_t ci = 0; ci < contigs.size(); ci++) {
         results[ci].contig_name = contigs[ci].id;
     }
+
+    std::vector<size_t> contig_work(contigs.size());
+    std::iota(contig_work.begin(),contig_work.end(),0);
+    std::stable_sort(contig_work.begin(),contig_work.end(),[&](size_t a,size_t b){return contigs[a].sequence.size()>contigs[b].sequence.size();});
 
     // Parallel deconvolution
     #pragma omp parallel num_threads(config.threads)
@@ -426,66 +526,108 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         bam_hdr_t *t_hdr = sam_hdr_read(t_sf);
         hts_idx_t *t_idx = sam_index_load(t_sf, config.bam_file.c_str());
 
-        DeconvolutionConfig deconv_config;
-        deconv_config.min_ancient_depth = config.min_ancient_depth;
-        deconv_config.min_modern_depth = config.min_modern_depth;
-        deconv_config.min_mapq = config.min_mapq;
-        deconv_config.min_baseq = config.min_baseq;
-        deconv_config.polish_ancient = config.polish_ancient;
-        deconv_config.em_iterations = config.em_iterations;
-        deconv_config.use_full_likelihood = config.use_full_likelihood;
-        deconv_config.use_length_model = config.use_length_model;
-        deconv_config.length_weight = config.length_weight;
-        deconv_config.mode_length_ancient = config.mode_length_ancient;
-        deconv_config.std_length_ancient = config.std_length_ancient;
-        deconv_config.mode_length_modern = config.mode_length_modern;
-        deconv_config.std_length_modern = config.std_length_modern;
+        DeconvolutionConfig worker_config;
+        worker_config.min_ancient_depth = config.min_ancient_depth;
+        worker_config.min_modern_depth = config.min_modern_depth;
+        worker_config.min_zp = dc_config.min_zp;
+        worker_config.require_zp = dc_config.require_zp;
+        worker_config.min_mapq = config.min_mapq;
+        worker_config.min_baseq = config.min_baseq;
+        worker_config.polish_ancient = config.polish_ancient;
+        worker_config.em_iterations = config.em_iterations;
+        worker_config.use_full_likelihood = config.use_full_likelihood;
+        worker_config.use_length_model = config.use_length_model;
+        worker_config.length_weight = config.length_weight;
+        worker_config.mode_length_ancient = config.mode_length_ancient;
+        worker_config.std_length_ancient = config.std_length_ancient;
+        worker_config.mode_length_modern = config.mode_length_modern;
+        worker_config.std_length_modern = config.std_length_modern;
 
-        deconv_config.use_identity_model = config.use_identity_model;
-        deconv_config.identity_weight = config.identity_weight;
-        deconv_config.mode_identity_ancient = config.mode_identity_ancient;
-        deconv_config.std_identity_ancient = config.std_identity_ancient;
-        deconv_config.mode_identity_modern = config.mode_identity_modern;
-        deconv_config.std_identity_modern = config.std_identity_modern;
-        deconv_config.auto_estimate_params = config.auto_estimate_params;
-        deconv_config.prior_ancient = config.prior_ancient;
-        deconv_config.write_position_stats = config.write_position_stats;
-        deconv_config.write_read_classifications = config.write_modern_bam || config.write_read_pools;
-        deconv_config.p_modern_hard = config.modern_bam_threshold;
-        deconv_config.p_ancient_hard = config.ancient_bam_threshold;
-        deconv_config.strict_channels = config.strict_channels;
-        deconv_config.consensus_min_depth = config.consensus_min_depth;
-        deconv_config.consensus_channel_all = config.consensus_channel_all;
-        deconv_config.no_harmonize = config.no_harmonize;
-        deconv_config.consensus_mask_ends = config.consensus_mask_ends;
-        deconv_config.write_consensus_table = config.write_consensus_table;
-        deconv_config.divergence = config.divergence;
-        deconv_config.shared_background = config.shared_background;
-        deconv_config.leave_one_site_out = config.leave_one_site_out;
-        deconv_config.em_unweighted = config.em_unweighted;
-        deconv_config.fixed_damage = config.fixed_damage;
-        deconv_config.fix_damage_refit = config.fix_damage_refit;
-        deconv_config.fix_damage_fit = config.fix_damage_fit;
-        deconv_config.fix_classifier_strand = config.fix_classifier_strand;
-        deconv_config.pair_molecule = config.pair_molecule;
-        deconv_config.pair_ends = config.pair_ends;
-        deconv_config.loo_prior_fallback = config.loo_prior_fallback;
-        deconv_config.report_loglik = config.report_loglik;
+        worker_config.use_identity_model = config.use_identity_model;
+        worker_config.identity_weight = config.identity_weight;
+        worker_config.mode_identity_ancient = config.mode_identity_ancient;
+        worker_config.std_identity_ancient = config.std_identity_ancient;
+        worker_config.mode_identity_modern = config.mode_identity_modern;
+        worker_config.std_identity_modern = config.std_identity_modern;
+        worker_config.auto_estimate_params = config.auto_estimate_params;
+        worker_config.prior_ancient = config.prior_ancient;
+        worker_config.write_position_stats = config.write_position_stats;
+        worker_config.write_read_classifications = config.write_modern_bam || config.write_read_pools;
+        worker_config.p_modern_hard = config.modern_bam_threshold;
+        worker_config.p_ancient_hard = config.ancient_bam_threshold;
+        worker_config.strict_channels = config.strict_channels;
+        worker_config.consensus_min_depth = config.consensus_min_depth;
+        worker_config.consensus_channel_all = config.consensus_channel_all;
+        worker_config.no_harmonize = config.no_harmonize;
+        worker_config.genotype_policy.interior_veto=config.interior_veto;
+        worker_config.genotype_policy.min_depth=config.consensus_min_depth;
+        worker_config.genotype_policy.min_posterior=config.genotype_posterior;
+        if(profile_request){worker_config.genotype_policy.mixed=profile_request->genotype_mixed;worker_config.genotype_policy.minor=profile_request->genotype_minor;worker_config.genotype_policy.mixed_depth=profile_request->genotype_mixed_depth;}
+        worker_config.consensus_mask_ends = config.consensus_mask_ends;
+        worker_config.write_consensus_table = config.write_consensus_table;
+        worker_config.divergence = config.divergence;
+        worker_config.shared_background = config.shared_background;
+        worker_config.leave_one_site_out = config.leave_one_site_out;
+        worker_config.em_unweighted = config.em_unweighted;
+        worker_config.fixed_damage = config.fixed_damage;
+        worker_config.fix_damage_refit = config.fix_damage_refit;
+        worker_config.fix_damage_fit = config.fix_damage_fit;
+        worker_config.fix_classifier_strand = config.fix_classifier_strand;
+        worker_config.pair_molecule = config.pair_molecule;
+        worker_config.pair_ends = config.pair_ends;
+        worker_config.loo_prior_fallback = config.loo_prior_fallback;
+        worker_config.report_loglik = config.report_loglik;
 
-        #pragma omp for schedule(dynamic, 50)
-        for (size_t ci = 0; ci < contigs.size(); ci++) {
+        #pragma omp for schedule(dynamic, 1)
+        for (size_t work = 0; work < contig_work.size(); work++) {
+            const size_t ci=contig_work[work];
+            try {
+            if(batch && batch_half>=0) {
+                if(!batch->results[batch_half].at(ci))throw std::runtime_error("missing batched half contig");
+                results[ci].deconv=std::move(*batch->results[batch_half][ci]);
+                batch->results[batch_half][ci].reset();
+                continue;
+            }
+            auto deconv_config=worker_config;
+            if(config.damage_genotype) {
+                deconv_config.genotype_binary_header=capture_genotype?&genotype_header:nullptr;deconv_config.genotype_contig_index=ci;
+                deconv_config.genotype_model=&genotype_fit.models.at(genotype_fit.assignments.at(contigs[ci].id));
+                deconv_config.genotype_spool=(std::filesystem::path(config.output_dir)/"genotype_spool"/(sha256_text(contigs[ci].id)+".tsv")).string();
+            }
+            auto fanout=[&](const std::vector<bam1_t*>& reads) {
+              if(!batch)return;
+              timing::Phase phase("g7_halves");
+              std::array<std::vector<bam1_t*>,2> partition;
+              for(auto* read:reads)partition[halves::rank(batch->seed,batch->library,halves::molecule_id(bam_get_qname(read)))&1].push_back(read);
+              for(int h=0;h<2;++h) {
+                auto half_config=deconv_config;
+                auto header=genotype_header;header.bam_sha=batch->pool_sha[h];
+                half_config.genotype_binary_header=capture_genotype?&header:nullptr;
+                std::filesystem::create_directories(batch->directories[h]/"genotype_spool");
+                half_config.genotype_spool=(batch->directories[h]/"genotype_spool"/(sha256_text(contigs[ci].id)+".tsv")).string();
+                batch->results[h][ci]=std::make_shared<DeconvolutionResult>(deconvolve_contig(
+                  contigs[ci].sequence,contigs[ci].id,t_sf,t_hdr,t_idx,gm,half_config,&partition[h]));
+              }
+            };
             results[ci].deconv = deconvolve_contig(
                 contigs[ci].sequence,
                 contigs[ci].id,
                 t_sf, t_hdr, t_idx,
                 gm,
-                deconv_config
+                deconv_config,nullptr,batch?std::function<void(const std::vector<bam1_t*>&)>(fanout):std::function<void(const std::vector<bam1_t*>&)>{}
             );
+            } catch(...) {contig_errors[ci]=std::current_exception();}
         }
 
         hts_idx_destroy(t_idx);
         bam_hdr_destroy(t_hdr);
         sam_close(t_sf);
+    }
+
+    timing::Phase output_phase("reports");
+    for(size_t ci=0;ci<contigs.size();++ci) {
+        if(contig_errors[ci])std::rethrow_exception(contig_errors[ci]);
+        std::cerr<<results[ci].deconv.diagnostic_trace;
     }
 
     // Write read pools (second pass over the input): modern_reads.bam (p_ancient <= modern threshold) with
@@ -569,10 +711,14 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
     std::ofstream stats_out(config.output_dir + "/deconvolution_stats.tsv");
     std::ofstream all_out,policy_out,harmonization_out;
     std::ofstream consensus_table_out;
+    std::unique_ptr<genotypes::binary::Writer> genotype_output;
+    if(capture_genotype)genotype_output=std::make_unique<genotypes::binary::Writer>(std::filesystem::path(config.output_dir)/"genotype_evidence.bin",genotype_header);
     if(config.write_consensus_table) {
         consensus_table_out.open(config.output_dir+"/consensus_table.tsv");
         if(!consensus_table_out){std::cerr<<"Error: cannot write consensus_table.tsv\n";return 1;}
-        write_consensus_table_header(consensus_table_out);
+        if(capture_genotype)genotypes::write_locator(consensus_table_out,std::filesystem::path(config.output_dir)/"consensus_table.tsv",std::filesystem::path(config.output_dir)/"genotype_evidence.bin",genotype_header);
+        if(config.damage_genotype){genotypes::write_policy(consensus_table_out,{config.consensus_min_depth,config.genotype_posterior,profile_request->genotype_mixed,profile_request->genotype_mixed_depth,profile_request->genotype_minor,config.interior_veto});genotypes::write_header(consensus_table_out);}
+        else write_consensus_table_header(consensus_table_out);
         consensus_table_out<<"# min_depth="<<(config.consensus_min_depth>0?config.consensus_min_depth:3)
             <<" min_baseq="<<config.min_baseq<<" ancient_threshold="<<config.ancient_bam_threshold
             <<" modern_threshold="<<config.modern_bam_threshold<<" mask_K="<<config.consensus_mask_ends<<"\n";
@@ -661,7 +807,23 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         }
 
         // Write stats
-        if(config.write_consensus_table)for(const auto& row:dr.consensus_table)write_consensus_table_row(consensus_table_out,name,row);
+        if(genotype_output){
+          if(!dr.genotype_binary_spool.empty()){timing::Phase phase("evidence_write");genotypes::binary::Reader input(dr.genotype_binary_spool);if(genotypes::binary::encode(input.metadata())!=genotypes::binary::encode(genotype_header))throw std::runtime_error("binary spool metadata mismatch");for(size_t i=0;i<input.index().size();++i)genotype_output->copy(input.index()[i],input.raw(i));std::filesystem::remove(dr.genotype_binary_spool);}
+          else for(uint32_t pos=0;pos<contigs[ci].sequence.size();++pos)genotype_output->append({uint32_t(ci),pos,{}});
+        }
+        if(config.write_consensus_table) {
+            std::ifstream evidence(dr.genotype_spool);
+            for(const auto& row:dr.consensus_table) {
+                if(!config.damage_genotype){write_consensus_table_row(consensus_table_out,name,row);continue;}
+                std::string extra=".\t.\t.\t.\t.\t.\t.\t.\t.\t.\t.\t.\t.\t.\t.";
+                if(row.channel==2) {
+                    if(!dr.genotype_spool.empty()) {if(!std::getline(evidence,extra))throw std::runtime_error("truncated genotype spool");}
+                    else {genotypes::Evidence e;e.enabled=true;e.reference=contigs[ci].sequence[row.pos];extra=genotypes::extra(e,genotypes::call_site(e,genotypes::Policy{}));}
+                }
+                genotypes::write_row(consensus_table_out,name,row,extra);
+            }
+            if(!dr.genotype_spool.empty()){std::string surplus;if(std::getline(evidence,surplus))throw std::runtime_error("extra genotype spool rows");evidence.close();std::filesystem::remove(dr.genotype_spool);}
+        }
         if(config.consensus_mask_ends>0)mask_stats<<name<<"\t"<<config.consensus_mask_ends<<"\t"<<dr.consensus_masked_only<<"\n";
         if(config.no_harmonize)for(const auto&s:dr.harmonization_skipped)
             harmonization_out<<name<<"\t"<<s.pos+1<<"\t"<<s.ancient<<"\t"<<s.modern<<"\n";
@@ -838,6 +1000,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         }
     }
 
+    if(genotype_output)genotype_output->close();
     // Write dynamic thresholds to file
     std::ofstream thresh_out(config.output_dir + "/dynamic_thresholds.tsv");
     thresh_out << "parameter\tvalue\n";
@@ -897,6 +1060,7 @@ int run_deconvolver(int argc, char **argv) {
                                          "--bam",
                                          "--bam-list",
                                          "--consensus-channel",
+                                         "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
                                          "--consensus-mask-ends",
                                          "--consensus-min-depth",
                                          "--consensus-min-post",
@@ -946,6 +1110,8 @@ int run_deconvolver(int argc, char **argv) {
                                          "--std-length-ancient",
                                          "--std-length-modern",
                                          "--strict-channels",
+                                         "--g1-separate-pass",
+                                         "--phase-timers",
                                          "--threads",
                                          "--use-identity-model",
                                          "--verbose",
@@ -959,6 +1125,7 @@ int run_deconvolver(int argc, char **argv) {
                                                "--bam",
                                                "--bam-list",
                                                "--consensus-channel",
+                                               "--genotype-folds", "--genotype-posterior", "--interior-veto",
                                                "--consensus-mask-ends",
                                                "--consensus-min-depth",
                                                "--contigs",

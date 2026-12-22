@@ -1,0 +1,67 @@
+#pragma once
+#include "genotype_crossfit.h"
+#include "genotype_evidence.h"
+#include "interior_support.h"
+#include "../util/phase_timer.h"
+namespace amber::genotypes {
+// Freeze exclusions under a preliminary globally held-out fit. Never iterate
+// exclusions against the rates they generate. Memory is bounded to one contig's
+// observations plus the sparse excluded coordinates for the library.
+inline DamageAnalysis extract_calibration(const std::string& bam,
+    const Crossfit& seed, const Policy& policy, DamageComputeConfig config,
+    const std::unordered_set<std::string>& contigs,
+    const std::filesystem::path& out,bool parallel=true) {
+  std::map<std::string,std::unordered_set<int>> excluded;
+  std::string current;
+  std::map<int,Evidence> sites;
+  std::ofstream audit(out/"genotype_excluded_sites.tsv");
+  audit.exceptions(std::ios::badbit|std::ios::failbit);
+  audit << "contig\tpos\traw\tseed_call\treason\n";
+  auto flush=[&]() {
+    std::vector<std::pair<int,const Evidence*>> ordered;for(const auto& [pos,e]:sites)ordered.emplace_back(pos,&e);
+    std::vector<Site> calls(ordered.size());std::vector<std::exception_ptr> errors(ordered.size());
+    const int threads=parallel?config.threads:1;
+    #pragma omp parallel for num_threads(threads) if(threads>1) schedule(dynamic,64)
+    for(size_t i=0;i<ordered.size();++i)try{calls[i]=call_site(*ordered[i].second,policy);}catch(...){errors[i]=std::current_exception();}
+    for(size_t i=0;i<ordered.size();++i) {
+      if(errors[i])std::rethrow_exception(errors[i]);
+      const auto pos=ordered[i].first;const auto& e=*ordered[i].second;const auto& call=calls[i];
+      const bool changed=std::string("ACGT").find(call.full.base)!=std::string::npos && call.full.base!=e.reference;
+      if(call.full.mixed || changed) {
+        excluded[current].insert(pos);
+        audit << current << '\t' << pos+1 << '\t' << e.reference << '\t'
+              << call.full.base << '\t' << (call.full.mixed?"likelihood_mixed":"changed") << '\n';
+      } else if(call.base=='N') {
+        audit << current << '\t' << pos+1 << '\t' << e.reference << "\tN\tretained_uncallable:" << call.reason << '\n';
+      }
+    }
+    sites.clear();
+  };
+  config.max_position=25;config.pair_ends=true;config.genotype_extraction=true;
+  config.observe_site=[&](const std::string& name,int pos,char raw,char seen,
+      int q,int d5,int d3,bool reverse,bool interior) {
+    if(name!=current){flush();current=name;}
+    const auto index=std::string("ACGT").find(seen);
+    if(index==std::string::npos)return;
+    auto& e=sites[pos];e.enabled=true;e.reference=raw;
+    DamageReadObs o{seen,static_cast<uint8_t>(q),d5,d3,0,reverse};
+    const auto& model=seed.models.at(seed.assignments.at(name));
+    e.observations.push_back({quantize(genotype_emission_probabilities(o,model)),1,int(index),interior});
+  };
+  DamageAnalysis ignored, result;std::string error;
+  timing::Phase exclusion_phase("calibration_exclusion");
+  if(!compute_damage_analysis(bam,ignored,error,config,&contigs))
+    throw std::runtime_error("genotype exclusion pass: "+error);
+  flush();audit.close();
+  exclusion_phase.stop();
+  config.observe_site={};
+  config.include_site=[&](const std::string& name,int pos) {
+    const auto it=excluded.find(name);
+    return it==excluded.end() || !it->second.count(pos);
+  };
+  timing::Phase rank_phase("calibration_rank25");
+  if(!compute_damage_analysis(bam,result,error,config,&contigs))
+    throw std::runtime_error("genotype rank25 extraction: "+error);
+  return result;
+}
+} // namespace amber::genotypes

@@ -1,5 +1,6 @@
 #pragma once
 #include "../util/sha256.h"
+#include "../util/phase_timer.h"
 #include "library_damage_profile.h"
 #include "molecule_routes.h"
 #include "sample_consensus.h"
@@ -491,6 +492,8 @@ workflow(const std::vector<std::string> &args,
       global_profile_sha;
   bool write_profile = false;
   std::optional<uint64_t> split_seed;
+  bool separate_pass=false;
+  bool phase_timers=false;
   std::optional<double> primary;
   std::set<double> levelset;
   std::vector<std::string> forward;
@@ -525,6 +528,7 @@ workflow(const std::vector<std::string> &args,
                                         "--ancient-bam-threshold",
                                         "--consensus-min-depth",
                                         "--consensus-channel",
+                                        "--genotype-folds", "--genotype-posterior",
                                         "--consensus-mask-ends",
                                         "--divergence"};
   for (size_t i = 0; i < args.size(); ++i) {
@@ -534,7 +538,10 @@ workflow(const std::vector<std::string> &args,
         throw std::runtime_error("missing value: " + a);
       return args[i];
     };
-    if (a == "--split-halves")
+    if(a=="--interior-veto") {auto v=value();if(v!="off"&&v!="ta"&&v!="raw-ctga")throw std::runtime_error("invalid interior veto scope");sample_options.interior_veto=v;forward.insert(forward.end(),{a,v});}
+    else if(a=="--damage-genotype") {sample_options.genotype=true;sample_options.mixed=true;forward.push_back(a);}
+    else if(a=="--genotype-posterior") {auto v=value();sample_options.genotype_posterior=probability(v);forward.insert(forward.end(),{a,v});}
+    else if (a == "--split-halves")
       split_seed = samples::integer(value());
     else if (a == "--write-damage-profile")
       write_profile = true;
@@ -542,6 +549,8 @@ workflow(const std::vector<std::string> &args,
       global_profile = value();
     else if (a == "--damage-profile-sha256")
       global_profile_sha = profiles::hash(value());
+    else if (a == "--g1-separate-pass") separate_pass=true;
+    else if (a == "--phase-timers") phase_timers=true;
     else if (a == "--mixed-mask") {
       const auto v = value();
       const auto comma = v.find(',');
@@ -600,6 +609,7 @@ workflow(const std::vector<std::string> &args,
       if (valued.count(a)) {
         auto v = value();
         forward.push_back(v);
+        if(a=="--threads"){sample_options.threads=std::stoi(v);if(sample_options.threads<1)throw std::runtime_error("threads must be positive");}
         if (a == "--contigs")
           ref = v;
         if (a == "--min-mapq") {
@@ -685,6 +695,8 @@ workflow(const std::vector<std::string> &args,
   levelset.insert(*primary);
   std::vector<double> levels(levelset.begin(), levelset.end());
   fs::path destination = fs::absolute(out);
+  if(separate_pass)sample_options.contig_parallel=false;
+  FileHashMode file_hash_mode(!separate_pass);
   if (fs::exists(destination))
     throw std::runtime_error("assignment output must not exist: " +
                              destination.string());
@@ -693,6 +705,7 @@ workflow(const std::vector<std::string> &args,
       destination.string() + ".partial." + std::to_string(getpid());
   if (!fs::create_directory(stage))
     throw std::runtime_error("staging output already exists");
+  timing::Session phase_session(phase_timers);
   auto provenance = output(stage / "provenance.tsv");
   provenance << "kind\tlibrary\tsample\tpath_or_value\tsha256\n";
   std::vector<std::pair<fs::path, std::string>> inputs;
@@ -780,6 +793,9 @@ workflow(const std::vector<std::string> &args,
       a.insert(a.end(), {"--bam", (dirs[j] / "assigned.bam").string(),
                          "--output", (dirs[j] / "calls").string()});
       profiles::Request request;
+      request.serial_calibration=separate_pass;
+      request.genotype_evidence=sample_options.genotype && j==pi;
+      request.genotype_mixed=sample_options.mixed;request.genotype_minor=sample_options.minor;request.genotype_mixed_depth=sample_options.mixed_depth;
       request.write = write_profile || (split_seed && j == pi);
       request.context.library = l.id;
       request.context.sample = l.sample;
@@ -804,10 +820,22 @@ workflow(const std::vector<std::string> &args,
                                      : "loaded:" + request.expected_sha;
       model_levels.push_back({fs::relative(dirs[j], stage).string() + "/", l.id,
                               std::to_string(j), origin});
+      const auto half_base=stage / "split_halves" / "libraries" / l.id;
+      if(split_seed && j==pi) {
+        timing::Phase phase("g7_halves");
+        halves::split(dirs[j]/"assigned.bam",l.id,*split_seed,half_base);
+        if(sample_options.genotype && !separate_pass) {
+          request.batch=std::make_shared<profiles::G1Batch>();
+          request.batch->seed=*split_seed;request.batch->library=l.id;
+          for(int h=0;h<2;++h){
+            request.batch->directories[h]=half_base/(h?"B":"A")/"calls";
+            request.batch->pool_sha[h]=sha256_file((half_base/(h?"B":"A")/"assigned.bam").string());
+          }
+        }
+      }
       int rc = legacy(a, &request);
       if (split_seed && j == pi && rc == 0) {
         const auto base = stage / "split_halves" / "libraries" / l.id;
-        halves::split(dirs[j] / "assigned.bam", l.id, *split_seed, base);
         const auto profile = dirs[j] / "calls" / "library_damage_profile.tsv";
         auto context = request.context;
         // Restore the exact context emitted by the primary worker, which adds
@@ -826,11 +854,15 @@ workflow(const std::vector<std::string> &args,
           half_args.insert(half_args.end(),
                            {"--bam", (base / half / "assigned.bam").string(),
                             "--output", (base / half / "calls").string()});
-          profiles::Request half_request;
+          profiles::Request half_request=request;
+          half_request.batch_half=std::string(half)=="A"?0:1;
+          half_request.write=false;half_request.input.clear();half_request.expected_sha.clear();
+          half_request.training_pool_sha=context.pool_sha;
           half_request.context = context;
           half_request.context.pool_sha =
               sha256_file((base / half / "assigned.bam").string());
           half_request.shared_model = &model;
+          timing::Phase half_phase("g7_halves");
           if (legacy(half_args, &half_request))
             throw std::runtime_error("half library call failed: " + l.id);
         }
@@ -873,11 +905,14 @@ workflow(const std::vector<std::string> &args,
               << '\n';
     }
   }
-  if (split_seed)
+  if (split_seed) {
+    timing::Phase phase("g7_halves_matched");
     halves::report(stage / "split_halves", sample_inputs, ref, consensus_depth,
                    sample_options, *split_seed);
+  }
   const auto sample_result = samples::write(stage, sample_inputs, ref,
                                             consensus_depth, sample_options);
+  timing::Phase reports_phase("reports");
   audit.close();
   loss.close();
   summary.close();
@@ -927,6 +962,8 @@ workflow(const std::vector<std::string> &args,
     complete << '\n';
   }
   complete.close();
+  reports_phase.stop();
+  if(phase_timers)phase_session.recorder.write(stage/"phases.tsv");
   fs::rename(stage, destination);
   return sample_result.passed ? 0 : 2;
 }

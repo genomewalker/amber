@@ -1,5 +1,8 @@
+#include "evidence_read_filter.h"
+#include "../util/phase_timer.h"
 #include "damage_profile.h"
 #include "molecule_routes.h"
+#include "interior_support.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -356,12 +359,13 @@ bool load_damage_profile(const std::string &fn, DamageProfile &dp, std::string &
 
 // Per-contig damage accumulator
 struct DamageAccumulator {
+  std::vector<uint64_t> rn5, rk5, rn3, rk3;
   std::vector<uint64_t> n_5p;  // C opportunities at 5' end
   std::vector<uint64_t> k_5p;  // C→T mismatches at 5' end
   std::vector<uint64_t> n_3p;  // G opportunities at 3' end
   std::vector<uint64_t> k_3p;  // G→A mismatches at 3' end
 
-  DamageAccumulator(int max_pos) : n_5p(max_pos, 0), k_5p(max_pos, 0),
+  DamageAccumulator(int max_pos) : rn5(max_pos), rk5(max_pos), rn3(max_pos), rk3(max_pos), n_5p(max_pos, 0), k_5p(max_pos, 0),
                                     n_3p(max_pos, 0), k_3p(max_pos, 0) {}
 };
 
@@ -1237,7 +1241,7 @@ static std::string detect_library_type_from_rates(const std::vector<uint64_t> &n
 // each observed aligned reference base contributes once, never a sequenced gap.
 static void process_molecule_damage(bam1_t* b,const MoleculePlacement& route,const bam1_t* owner,
     DamageAccumulator& acc,const DamageComputeConfig& config,std::vector<int>& ref_to_query,
-    std::vector<char>& reference) {
+    std::vector<char>& reference,const std::string& name) {
   auto* tag=bam_aux_get(b,"MD");const char* md=tag?bam_aux2Z(tag):nullptr;
   if(!md)return;
   const int n=b->core.l_qseq,span=bam_endpos(b)-b->core.pos;
@@ -1270,10 +1274,19 @@ static void process_molecule_damage(bam1_t* b,const MoleculePlacement& route,con
     int rp=b->core.pos+refpos;
     if(owner&&usable_reference_observation(owner,rp,config.min_baseq))continue;
     char rb=reference[qp],ob="=ACMGRSVTWYHKDBN"[bam_seqi(seq,qp)];
+    const char raw=rb, seen=ob;
     if(reverse){rb=complement(rb);ob=complement(ob);}
-    if(ob!='A'&&ob!='C'&&ob!='G'&&ob!='T')continue;
+    if(!evidence_base_passes(ob,qual[qp],config.min_baseq))continue;
     int d5=route.route==MoleculeRoute::merged?(reverse?n-qp:qp+1):molecule_distance5(route,rp);
     int d3=route.route==MoleculeRoute::merged?(reverse?qp+1:n-qp):molecule_distance3(route,rp);
+    if(config.observe_site) {
+      const auto qr=query_molecule_ranks(b,qp);
+      const bool interior=route.route==MoleculeRoute::pair?interior_ranks(d5,d3):interior_ranks(qr.first,qr.second);
+      config.observe_site(name,rp,raw,seen,qual[qp],d5,d3,reverse,interior);
+    }
+    if(config.include_site&&!config.include_site(name,rp))continue;
+    if(rb=='T'&&d5>=1&&d5<=config.max_position){++acc.rn5[d5-1];if(ob=='C')++acc.rk5[d5-1];}
+    if(rb=='A'&&d3>=1&&d3<=config.max_position){++acc.rn3[d3-1];if(ob=='G')++acc.rk3[d3-1];}
     if(rb=='C'&&d5>=1&&d5<=config.max_position){++acc.n_5p[d5-1];if(ob=='T')++acc.k_5p[d5-1];}
     if(rb=='G'&&d3>=1&&d3<=config.max_position){++acc.n_3p[d3-1];if(ob=='A')++acc.k_3p[d3-1];}
   }
@@ -1307,9 +1320,10 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
   // Accumulate statistics
   std::unordered_map<std::string, DamageAccumulator> accumulators;
   bam1_t *b = bam_init1();
+  auto next_read=[&](){timing::Phase phase("bam_read");return sam_read1(sf,hdr,b);};
 
   if(!config.pair_ends) {
-    while (sam_read1(sf, hdr, b) >= 0)process_alignment_damage(b, hdr, accumulators, config, contig_filter);
+    while (next_read() >= 0)process_alignment_damage(b, hdr, accumulators, config, contig_filter);
   } else {
     std::vector<bam1_t*> records;std::vector<int> ref_to_query;std::vector<char> reference;
     int current=-1;bool sorted=true;
@@ -1320,17 +1334,23 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
       auto it=accumulators.find(name);
       if(it==accumulators.end())it=accumulators.emplace(name,DamageAccumulator(config.max_position)).first;
       for(size_t i=0;i<records.size();++i)if(routes[i].selected) {
-        if(routes[i].route==MoleculeRoute::merged) {
+        if(routes[i].route==MoleculeRoute::merged && !config.genotype_extraction) {
           process_alignment_damage(records[i],hdr,accumulators,config,contig_filter);continue;
         }
         const bam1_t* owner=routes[i].route==MoleculeRoute::pair&&!routes[i].leader?records[routes[i].mate]:nullptr;
-        process_molecule_damage(records[i],routes[i],owner,it->second,config,ref_to_query,reference);
+        process_molecule_damage(records[i],routes[i],owner,it->second,config,ref_to_query,reference,name);
       }
       for(auto* r:records)bam_destroy1(r);records.clear();
     };
-    while(sam_read1(sf,hdr,b)>=0) {
-      if(b->core.tid<0||b->core.flag&(BAM_FUNMAP|BAM_FSECONDARY|BAM_FSUPPLEMENTARY))continue;
-      if(!(b->core.flag&BAM_FPAIRED)&&!rescued_single(b)) {
+    while(next_read()>=0) {
+      bool pass=false;
+      try { pass=evidence_read_passes(b,config.min_mapq,config.pair_ends,config.min_zp,config.require_zp); }
+      catch(const std::exception& e) {
+        err_out=e.what();for(auto* r:records)bam_destroy1(r);
+        bam_destroy1(b);bam_hdr_destroy(hdr);sam_close(sf);return false;
+      }
+      if(!pass)continue;
+      if(!config.genotype_extraction && !(b->core.flag&BAM_FPAIRED)&&!rescued_single(b)) {
         process_alignment_damage(b,hdr,accumulators,config,contig_filter);continue;
       }
       if(b->core.flag&BAM_FDUP)continue;
@@ -1376,9 +1396,21 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
       global_k_3p[i] += acc.k_3p[i];
     }
 
-    // Fit per-contig model
-    analysis.per_contig_model[contig] = fit_damage_model(
-      acc.n_5p, acc.k_5p, acc.n_3p, acc.k_3p, 0.5, config.refine_fit);
+    auto& model=analysis.per_contig_model[contig];
+    if(config.genotype_extraction) {
+      // Calibration needs exact counts only; fit the held-out folds globally.
+      model.stats_5p.resize(config.max_position);model.stats_3p.resize(config.max_position);
+      for(int i=0;i<config.max_position;++i) {
+        model.stats_5p[i].position=model.stats_3p[i].position=i+1;
+        model.stats_5p[i].n_opportunities=acc.n_5p[i];model.stats_5p[i].n_mismatches=acc.k_5p[i];
+        model.stats_3p[i].n_opportunities=acc.n_3p[i];model.stats_3p[i].n_mismatches=acc.k_3p[i];
+      }
+    } else model=fit_damage_model(acc.n_5p,acc.k_5p,acc.n_3p,acc.k_3p,.5,config.refine_fit);
+    model.reverse_5p.resize(config.max_position);model.reverse_3p.resize(config.max_position);
+    for(int i=0;i<config.max_position;++i) {
+      model.reverse_5p[i].n_opportunities=acc.rn5[i];model.reverse_5p[i].n_mismatches=acc.rk5[i];
+      model.reverse_3p[i].n_opportunities=acc.rn3[i];model.reverse_3p[i].n_mismatches=acc.rk3[i];
+    }
   }
 
   auto t_percontig = std::chrono::high_resolution_clock::now();

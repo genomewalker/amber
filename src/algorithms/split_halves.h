@@ -82,6 +82,15 @@ inline samples::Cell thin(samples::Cell c, uint64_t n, uint64_t seed) {
   std::mt19937_64 rng(seed);
   samples::Cell result;
   uint64_t remaining = c.depth();
+  result.evidence.enabled=c.evidence.enabled;result.evidence.reference=c.evidence.reference;
+  if(c.evidence.enabled){
+    std::vector<uint64_t> drawn(c.evidence.observations.size());
+    for(uint64_t j=0;j<n;++j){uint64_t v,limit=uint64_t(-remaining)%remaining;do{v=rng();}while(v<limit);v%=remaining;
+      for(size_t k=0;k<c.evidence.observations.size();++k){auto& o=c.evidence.observations[k];if(v<o.count){++drawn[k];--o.count;++result.raw[o.observed_base];break;}v-=o.count;}--remaining;
+    }
+    for(size_t k=0;k<drawn.size();++k)if(drawn[k]){auto o=c.evidence.observations[k];o.count=drawn[k];result.evidence.observations.push_back(o);}
+    result.zone5=c.zone5;result.zone3=c.zone3;return result;
+  }
   for (uint64_t j = 0; j < n; ++j) {
     // Rejection avoids modulo bias and makes the sequence independent of the
     // implementation of std::uniform_int_distribution.
@@ -105,14 +114,55 @@ inline samples::Cell thin(samples::Cell c, uint64_t n, uint64_t seed) {
 }
 inline void match(const fs::path &left, const fs::path &right,
                   const fs::path &out_a, const fs::path &out_b,
-                  const std::string &library, uint64_t seed, int min_depth) {
+                  const std::string &library, uint64_t seed, int min_depth, const samples::Options& options={},
+                  const std::string& only_contig={},const samples::ContigOffsets* offsets=nullptr) {
   samples::TableReader a(left), b(right);
+  if(!only_contig.empty()){a.seek_contig(only_contig,offsets->at(0).at(only_contig));b.seek_contig(only_contig,offsets->at(1).at(only_contig));}
   auto oa = samples::output(out_a), ob = samples::output(out_b);
-  write_consensus_table_header(oa);
-  write_consensus_table_header(ob);
+  std::unique_ptr<genotypes::binary::Writer> binary_a,binary_b;std::map<std::string,uint32_t> dictionary;
+  if(options.genotype){
+    auto ha=a.evidence_header(),hb=b.evidence_header();ha.provenance+="\ncoverage_match_seed="+std::to_string(seed)+";other="+hb.bam_sha;hb.provenance+="\ncoverage_match_seed="+std::to_string(seed)+";other="+a.evidence_header().bam_sha;
+    auto pa=out_a;pa.replace_extension(".bin");auto pb=out_b;pb.replace_extension(".bin");
+    binary_a=std::make_unique<genotypes::binary::Writer>(pa,ha);binary_b=std::make_unique<genotypes::binary::Writer>(pb,hb);
+    genotypes::write_locator(oa,out_a,pa,ha);genotypes::write_locator(ob,out_b,pb,hb);
+    for(size_t i=0;i<ha.contigs.size();++i)dictionary[ha.contigs[i].name]=i;
+  }
+  if(options.genotype){genotypes::Policy p{min_depth,options.genotype_posterior,options.mixed,options.mixed_depth,options.minor,options.interior_veto};genotypes::write_policy(oa,p);genotypes::write_policy(ob,p);}
+  if(options.genotype){genotypes::write_header(oa);genotypes::write_header(ob);}else{write_consensus_table_header(oa);write_consensus_table_header(ob);}
   auto audit = samples::output(out_a.parent_path() / "coverage.tsv");
   audit << "contig\tpos\tdepth_A\tdepth_B\tmatched_depth_each\n";
-  while (auto x = a.next()) {
+  const bool parallel=options.genotype&&options.contig_parallel&&options.threads>1&&only_contig.empty();
+  if(parallel) {
+    samples::ContigOffsets index{a.contig_offsets(),b.contig_offsets()};
+    const auto& contigs=a.evidence_header().contigs;
+    const auto work=out_a.parent_path()/"contig_match_spool";fs::create_directory(work);
+    auto local_options=options;local_options.threads=1;
+    std::vector<std::exception_ptr> errors(contigs.size());
+    #pragma omp parallel for num_threads(options.threads) schedule(dynamic,1)
+    for(size_t ci=0;ci<contigs.size();++ci)try {
+      auto dir=work/std::to_string(ci);fs::create_directory(dir);
+      match(left,right,dir/"A.tsv",dir/"B.tsv",library,seed,min_depth,local_options,contigs[ci].name,&index);
+    } catch(...){errors[ci]=std::current_exception();}
+    for(size_t ci=0;ci<contigs.size();++ci) {
+      if(errors[ci])std::rethrow_exception(errors[ci]);
+      const auto dir=work/std::to_string(ci);
+      for(const auto* name:{"A.tsv","B.tsv","coverage.tsv"}) {
+        std::ifstream in(dir/name);std::string line;
+        while(std::getline(in,line))if(!line.empty()&&line[0]!='#')break;
+        auto& out=std::string(name)=="A.tsv"?oa:std::string(name)=="B.tsv"?ob:audit;
+        std::array<char,65536> buffer;while(in){in.read(buffer.data(),buffer.size());out.write(buffer.data(),in.gcount());}
+        if(in.bad())throw std::runtime_error("matched contig merge failed");
+      }
+      for(int h=0;h<2;++h) {
+        genotypes::binary::Reader in(dir/(h?"B.bin":"A.bin"));
+        for(size_t k=0;k<in.index().size();++k)(h?binary_b:binary_a)->copy(in.index()[k],in.raw(k));
+      }
+      fs::remove_all(dir);
+    }
+    fs::remove(work);
+  }
+  while (!parallel) {
+    auto x=a.next();if(!x)break;
     auto y = b.next();
     if (!y || x->first != y->first)
       throw std::runtime_error("half coordinate mismatch");
@@ -124,13 +174,15 @@ inline void match(const fs::path &left, const fs::path &right,
     for (int h = 0; h < 2; ++h) {
       auto c = thin(h ? y->second : x->second, n,
                     rank(seed, library, key + (h ? ":B" : ":A")));
-      auto d = samples::decide(c, min_depth, samples::Options{});
+      auto d = samples::decide(c, min_depth, options.genotype?options:samples::Options{});
       d.row.pos = int(x->first.second - 1);
-      write_consensus_table_row(h ? ob : oa, x->first.first, d.row);
+      if(options.genotype)(h?binary_b:binary_a)->append(genotypes::binary_row(dictionary.at(x->first.first),d.row.pos,c.evidence));
+      if(options.genotype)genotypes::write_row(h?ob:oa,x->first.first,d.row,d.genotype_extra);else write_consensus_table_row(h ? ob : oa, x->first.first, d.row);
     }
   }
-  if (b.next())
+  if (!parallel && b.next())
     throw std::runtime_error("extra half coordinates");
+  if(binary_a)binary_a->close();if(binary_b)binary_b->close();
   oa.close();
   ob.close();
   audit.close();
@@ -177,7 +229,7 @@ inline void report(const fs::path &dir,
     match(base / "A" / "calls" / "consensus_table.tsv",
           base / "B" / "calls" / "consensus_table.tsv",
           base / "matched" / "A.tsv", base / "matched" / "B.tsv", lib.library,
-          seed, min_depth);
+          seed, min_depth, options);
     for (int h = 0; h < 2; ++h) {
       auto label = h ? "B" : "A";
       matched[h].push_back({lib.library, lib.sample,

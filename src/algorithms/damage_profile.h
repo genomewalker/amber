@@ -1,11 +1,17 @@
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace amber {
+
+// Genotype emissions only: empirical terminal rates require this many exact
+// held-out opportunities at each end/rank. Other callers retain fitted curves.
+inline constexpr uint64_t genotype_exact_rank_min_n = 1000;
+inline constexpr int genotype_exact_ranks = 15;
 
 // A minimal damage profile: per-contig vector of (position, rate)
 struct DamageEntry {
@@ -48,6 +54,11 @@ struct DamageComputeConfig {
   int threads = 1;            // Number of threads
   bool refine_fit = false;    // opt-in continuous numerical refinement, fixed concentration100
   bool pair_ends = false;     // true molecule ends, coordinate-sorted BAM required
+  double min_zp = 0;
+  bool require_zp = false;
+  bool genotype_extraction = false;
+  std::function<bool(const std::string&, int)> include_site;
+  std::function<void(const std::string&, int, char, char, int, int, int, bool, bool)> observe_site;
 };
 
 // Per-position damage statistics with confidence intervals
@@ -90,6 +101,10 @@ inline const char* classification_to_string(DamageClassification c) {
 
 // Bayesian damage model result for a single contig or globally
 struct DamageModelResult {
+  bool genotype_exact_rank_rates = false;
+  std::vector<PositionDamageStats> reverse_5p, reverse_3p;
+  double genotype_background_5p = 0, genotype_background_3p = 0;
+  bool genotype_background_ok_5p = false, genotype_background_ok_3p = false;
   double p_ancient = 0.0;              // Posterior P(ancient | data)
   double log_bf = 0.0;                 // Log Bayes factor log(P(data|ancient)/P(data|modern))
   DamageClassification classification = DamageClassification::UNCERTAIN;  // Three-tier classification

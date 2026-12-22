@@ -1,5 +1,7 @@
+#include <exception>
 #pragma once
 #include "consensus_policy.h"
+#include "genotype_evidence.h"
 #include "sequence_utils.h"
 #include <algorithm>
 #include <array>
@@ -20,12 +22,16 @@
 namespace amber::samples {
 namespace fs = std::filesystem;
 struct Options {
-  bool mixed = false, report = false;
+  bool mixed = false, report = false, genotype=false;
+  double genotype_posterior=.99;
+  std::string interior_veto="off";
   double minor = 0.2;
   uint64_t mixed_depth = 5;
   std::optional<double> max_discordance;
   std::optional<uint64_t> min_shared;
   std::set<std::string> replicate_samples{"S17", "S13", "S16"};
+  int threads=1;
+  bool contig_parallel=true;
 };
 struct Input {
   std::string library, sample;
@@ -54,6 +60,7 @@ inline std::ofstream output(const fs::path &p) {
   return s;
 }
 struct Cell {
+  genotypes::Evidence evidence;
   std::array<uint64_t, 6> raw{};
   uint64_t masked = 0;
   char called = 'N';
@@ -69,6 +76,8 @@ struct Cell {
     return n;
   }
   Cell &operator+=(const Cell &c) {
+    if(c.evidence.enabled){if(evidence.enabled&&evidence.reference!=c.evidence.reference)throw std::runtime_error("pooled genotype reference mismatch");evidence.enabled=true;evidence.reference=c.evidence.reference;evidence.observations.insert(evidence.observations.end(),c.evidence.observations.begin(),c.evidence.observations.end());}
+    else if(evidence.enabled)throw std::runtime_error("cannot mix genotype and majority evidence");
     for (int i = 0; i < 6; ++i) {
       if (raw[i] > std::numeric_limits<uint64_t>::max() - c.raw[i])
         throw std::runtime_error("pooled allele count overflow");
@@ -85,6 +94,10 @@ class TableReader {
   std::map<std::string, size_t> columns;
   std::string context;
   std::vector<std::string> row;
+  fs::path binary_path;
+  std::unique_ptr<genotypes::binary::Reader> binary_reader;
+  std::optional<genotypes::Policy> binary_policy;
+  std::string bound_contig;
   const std::string &get(const std::string &name) const {
     auto i = columns.find(name);
     if (i == columns.end() || i->second >= row.size())
@@ -99,6 +112,12 @@ public:
     std::string line;
     bool header = false;
     while (std::getline(in, line)) {
+      if(line.rfind("# genotype_binary\t",0)==0){
+        auto f=fields(line);if(f.size()!=4||binary_reader)throw std::runtime_error("invalid/duplicate binary locator");
+        binary_path=(p.parent_path()/f[1]).lexically_normal();binary_reader=std::make_unique<genotypes::binary::Reader>(binary_path);
+        const auto& h=binary_reader->metadata();if(h.reference_sha!=f[2]||h.bam_sha!=f[3])throw std::runtime_error("binary provenance differs from C5");
+      }
+      if(line.rfind("# genotype_policy ",0)==0){genotypes::Policy policy;std::istringstream values(line.substr(18));if(!(values>>policy.min_depth>>policy.min_posterior>>policy.mixed>>policy.mixed_depth>>policy.minor)||binary_policy)throw std::runtime_error("invalid/duplicate genotype policy");values >> policy.interior_veto;binary_policy=policy;}
       if (line.empty() || line[0] == '#')
         continue;
       auto f = fields(line);
@@ -110,13 +129,40 @@ public:
     }
     if (!header)
       throw std::runtime_error("missing C5 header: " + context);
+    if(binary_reader&&(!binary_policy||!genotypes::same_policy(*binary_policy,binary_reader->metadata().policy)))throw std::runtime_error("C5/binary policy mismatch");
+    if(columns.count("genotype_evidence"))throw std::runtime_error("text genotype evidence is no longer supported");
   }
+  const fs::path& evidence_path()const{return binary_path;}
+  std::map<std::string,std::streampos> contig_offsets() {
+    const auto begin=in.tellg();std::map<std::string,std::streampos> offsets;
+    std::string line,last;
+    while(true) {
+      auto offset=in.tellg();if(!std::getline(in,line))break;
+      if(line.empty()||line[0]=='#')continue;
+      size_t start=0;for(size_t k=0;k<columns.at("contig");++k){start=line.find('\t',start);if(start==std::string::npos)throw std::runtime_error("truncated C5 row");++start;}
+      auto name=line.substr(start,line.find('\t',start)-start);
+      if(name!=last){if(!offsets.emplace(name,offset).second)throw std::runtime_error("noncontiguous C5 contig");last=name;}
+    }
+    if(in.bad())throw std::runtime_error("C5 index read failed");
+    in.clear();in.seekg(begin);return offsets;
+  }
+  void seek_contig(const std::string& name,std::streampos offset) {
+    in.clear();in.seekg(offset);bound_contig=name;
+    if(binary_reader) {
+      const auto& dictionary=binary_reader->metadata().contigs;
+      auto it=std::find_if(dictionary.begin(),dictionary.end(),[&](const auto& c){return c.name==name;});
+      if(it==dictionary.end())throw std::runtime_error("missing binary contig");
+      binary_reader->seek_contig(it-dictionary.begin());
+    }
+  }
+  const genotypes::binary::Header& evidence_header()const{if(!binary_reader)throw std::runtime_error("missing primary binary evidence");return binary_reader->metadata();}
   std::optional<std::pair<std::pair<std::string, uint64_t>, Cell>> next() {
     std::string line;
     while (std::getline(in, line)) {
       if (line.empty() || line[0] == '#')
         continue;
       row = fields(line);
+      if(!bound_contig.empty()&&get("contig")!=bound_contig)return std::nullopt;
       if (get("channel") != "all")
         continue;
       Cell c;
@@ -138,6 +184,15 @@ public:
           call.find_first_not_of("ACGTN") != std::string::npos)
         throw std::runtime_error("invalid C5 call");
       c.called = call[0];
+      if(binary_reader) {
+        c.evidence.enabled=true;const auto& reference=get("genotype_reference");
+        if(reference.size()!=1||reference.find_first_not_of("ACGTNacgtn")!=std::string::npos)throw std::runtime_error("invalid genotype reference");
+        c.evidence.reference=reference[0];genotypes::binary::Row binary;
+        if(!binary_reader->next(binary)||binary.contig>=binary_reader->metadata().contigs.size()||binary_reader->metadata().contigs[binary.contig].name!=get("contig")||uint64_t(binary.pos)+1!=integer(get("pos")))throw std::runtime_error("C5/binary coordinates differ");
+        c.evidence.observations=genotypes::from_binary(binary);
+        std::array<uint64_t,4> counts{};for(const auto&o:c.evidence.observations){if(o.count>UINT64_MAX-counts[o.observed_base])throw std::runtime_error("genotype evidence overflow");counts[o.observed_base]+=o.count;}
+        for(int k=0;k<4;++k)if(counts[k]!=c.raw[k])throw std::runtime_error("genotype evidence/raw count mismatch");
+      }
       c.zone5 = std::stoi(get("zone_5p"));
       c.zone3 = std::stoi(get("zone_3p"));
       c.zone_share = std::stod(get("damage_zone_support_share"));
@@ -146,6 +201,7 @@ public:
         throw std::runtime_error("C5 positions are one-based");
       return std::make_pair(std::make_pair(get("contig"), pos), c);
     }
+    if(binary_reader){genotypes::binary::Row extra;if(binary_reader->next(extra))throw std::runtime_error("extra binary evidence rows");}
     if (in.bad())
       throw std::runtime_error("C5 audit read failed: " + context);
     return std::nullopt;
@@ -159,6 +215,8 @@ enum MaskFlag : uint16_t {
 };
 struct Decision {
   ConsensusTableRow row;
+  std::string genotype_extra,genotype_reason;
+  const genotypes::Evidence* evidence=nullptr;
   char majority = 'N', unmasked = 'N', masked = 'N';
   bool mixed = false, fixed = false, discordant = false, library_mixed = false;
 };
@@ -188,15 +246,23 @@ inline Decision decide(const Cell &c, int min_depth, const Options &options,
   std::sort(sorted.begin(), sorted.end());
   d.mixed = options.mixed && depth >= options.mixed_depth && depth > 0 &&
             double(sorted[2]) / double(depth) >= options.minor;
-  d.unmasked = discordant ? 'N' : d.majority;
+  genotypes::Site genotype;
+  if(options.genotype) {
+    if(!c.evidence.enabled)throw std::runtime_error("missing damage genotype evidence");
+    genotypes::Policy policy{min_depth,options.genotype_posterior,options.mixed,options.mixed_depth,options.minor,options.interior_veto};
+    d.evidence=&c.evidence;genotype=genotypes::call_site(c.evidence,policy);d.mixed=genotype.full.mixed;
+    d.genotype_extra=genotypes::extra(c.evidence,genotype);d.genotype_reason=genotype.reason;
+  }
+  d.unmasked = discordant ? 'N' : options.genotype?genotype.full.unmasked:d.majority;
   const bool veto_library = library_mixed;
-  d.masked = (d.mixed || veto_library) ? 'N' : d.unmasked;
+  d.masked = (d.mixed || veto_library || discordant) ? 'N' : options.genotype?genotype.base:d.unmasked;
   d.fixed = d.masked != 'N' && !d.mixed;
   d.row = consensus_table_row(detail, 0, 2, d.masked, min_depth, c.zone5,
                               c.zone3, false, false);
   // Zone share is retained for a library; pooled alternate-allele zone support
   // cannot be reconstructed from the original C5 table and stays unavailable.
   d.row.zone_share = c.zone_share;
+  if(options.genotype)d.row.posterior=*std::max_element(genotype.full.posterior.begin(),genotype.full.posterior.end());
   if (d.mixed)
     d.row.flags |= mixed_site;
   if (discordant)
@@ -217,16 +283,28 @@ struct Entity {
   std::ofstream unmasked, masked, table, mask;
   std::vector<uint8_t> states;
   std::string sequence, masked_sequence;
+  std::unique_ptr<genotypes::binary::Writer> evidence_writer;
+  std::map<std::string,uint32_t> evidence_contigs;
+  fs::path directory;
   explicit Entity(std::string i, std::string s, std::string k,
-                  const fs::path &dir, const Options &options, int min_depth)
+                  const fs::path &dir, const Options &options, int min_depth,
+                  const genotypes::binary::Header* metadata=nullptr,const fs::path& shared={})
       : id(std::move(i)), sample(std::move(s)), kind(std::move(k)) {
+    directory=dir;
     fs::create_directories(dir);
     unmasked = output(dir / "all_consensus.fa");
     masked = output(dir / (id + "_masked.fa"));
     table = output(dir / "consensus_table.tsv");
     mask = output(dir / "mask.tsv");
+    if(options.genotype){
+      if(!metadata)throw std::runtime_error("missing primary evidence metadata");
+      auto path=shared.empty()?dir/"genotype_evidence.bin":shared;
+      genotypes::write_locator(table,dir/"consensus_table.tsv",path,*metadata);
+      if(shared.empty()){evidence_writer=std::make_unique<genotypes::binary::Writer>(path,*metadata);for(size_t i=0;i<metadata->contigs.size();++i)evidence_contigs[metadata->contigs[i].name]=i;}
+    }
+    if(options.genotype)genotypes::write_policy(table,{min_depth,options.genotype_posterior,options.mixed,options.mixed_depth,options.minor,options.interior_veto});
     std::ostringstream header;
-    write_consensus_table_header(header);
+    if(options.genotype)genotypes::write_header(header);else write_consensus_table_header(header);
     auto h = header.str();
     auto at = h.find("AMBER_consensus_v1");
     if (at != std::string::npos)
@@ -251,14 +329,18 @@ struct Entity {
     mask << "contig\tpos\treason\n";
   }
   void emit(const std::string &contig, int pos, Decision d) {
+    timing::Phase phase("g5_masking");
     d.row.pos = pos;
+    if(evidence_writer){if(!d.evidence)throw std::runtime_error("missing pooled evidence");evidence_writer->append(genotypes::binary_row(evidence_contigs.at(contig),pos,*d.evidence));}
     std::ostringstream line;
     write_consensus_table_row(line, contig, d.row);
     auto text = line.str();
+    if(!d.genotype_extra.empty())text=text.substr(0,text.size()-1)+'\t'+d.genotype_extra+'\n';
     table << text.substr(0, text.size() - 1) << '\t' << sample << '\t' << id
           << '\t' << d.majority << '\t' << d.unmasked << '\t' << d.mixed << '\t'
           << d.fixed << '\t' << d.discordant << '\t' << d.library_mixed << '\t';
     std::string reason;
+    if(!d.genotype_reason.empty()&&d.genotype_reason!="PASS")reason=d.genotype_reason;
     if (d.mixed)
       reason = kind == "sample" ? "pooled_mixed" : "library_mixed";
     if (d.discordant)
@@ -282,10 +364,31 @@ struct Entity {
     }
   }
   void close() {
+    if(evidence_writer)evidence_writer->close();
     unmasked.close();
     masked.close();
     table.close();
     mask.close();
+  }
+  void merge(const Entity& part) {
+    for(auto item:{std::make_pair(&unmasked,fs::path("all_consensus.fa")),
+                   std::make_pair(&masked,fs::path(id+"_masked.fa")),
+                   std::make_pair(&table,fs::path("consensus_table.tsv")),
+                   std::make_pair(&mask,fs::path("mask.tsv"))}) {
+      std::ifstream in(part.directory/item.second);if(!in)throw std::runtime_error("missing contig output");
+      if(item.first==&table) {
+        std::string line;while(std::getline(in,line))if(!line.empty()&&line[0]!='#')break;
+      } else if(item.first==&mask){std::string header;std::getline(in,header);}
+      // Empty mask bodies are valid and ostream<<rdbuf would set failbit.
+      std::array<char,65536> buffer;
+      while(in){in.read(buffer.data(),buffer.size());item.first->write(buffer.data(),in.gcount());}
+      if(in.bad())throw std::runtime_error("contig output read failed");
+    }
+    if(evidence_writer) {
+      genotypes::binary::Reader input(part.directory/"genotype_evidence.bin");
+      for(size_t i=0;i<input.index().size();++i)evidence_writer->copy(input.index()[i],input.raw(i));
+    }
+    states.insert(states.end(),part.states.begin(),part.states.end());
   }
 };
 struct PairStats {
@@ -472,73 +575,134 @@ inline Result report(const fs::path &stage,
   gate.close();
   return result;
 }
+struct WriteParts {
+  std::vector<std::unique_ptr<Entity>> libraries,samples;
+};
+using ContigOffsets=std::vector<std::map<std::string,std::streampos>>;
 inline Result write(const fs::path &stage, const std::vector<Input> &inputs,
                     const std::string &reference, int min_depth,
-                    const Options &options) {
+                    const Options &options,WriteParts* parts=nullptr,
+                    const std::string& only_contig={},const ContigOffsets* offsets=nullptr,
+                    const FASTASequence* selected_reference=nullptr) {
+  timing::Phase recount_phase("recount");
   std::vector<std::unique_ptr<TableReader>> readers;
   std::vector<std::unique_ptr<Entity>> libraries, samples;
   std::map<std::string, size_t> sample_indices;
   std::vector<size_t> group;
-  for (const auto &input : inputs) {
-    readers.push_back(std::make_unique<TableReader>(input.table));
+  for(const auto& input:inputs)readers.push_back(std::make_unique<TableReader>(input.table));
+  if(!only_contig.empty())for(size_t i=0;i<readers.size();++i)
+    readers[i]->seek_contig(only_contig,offsets->at(i).at(only_contig));
+  for (size_t input_index=0;input_index<inputs.size();++input_index) {
+    const auto& input=inputs[input_index];auto& reader=*readers[input_index];
     libraries.push_back(std::make_unique<Entity>(
         input.library, input.sample, "library",
-        stage / "library_genomes" / input.library, options, min_depth));
+        stage / "library_genomes" / input.library, options, min_depth,options.genotype?&reader.evidence_header():nullptr,reader.evidence_path()));
     auto it = sample_indices.find(input.sample);
     if (it == sample_indices.end()) {
       size_t n = samples.size();
       sample_indices.emplace(input.sample, n);
+      genotypes::binary::Header pooled_header;fs::path shared;
+      if(options.genotype){
+        pooled_header=reader.evidence_header();std::string provenance;size_t members=0;
+        for(size_t k=0;k<inputs.size();++k)if(inputs[k].sample==input.sample){
+          const auto& h=readers[k]->evidence_header();if(h.reference_sha!=pooled_header.reference_sha||h.contigs.size()!=pooled_header.contigs.size()||!genotypes::same_policy(h.policy,pooled_header.policy))throw std::runtime_error("pooled evidence metadata mismatch");
+          for(size_t i=0;i<h.contigs.size();++i)if(h.contigs[i].name!=pooled_header.contigs[i].name||h.contigs[i].length!=pooled_header.contigs[i].length)throw std::runtime_error("pooled contig dictionary mismatch");
+          provenance+=inputs[k].library+":"+h.bam_sha+":"+h.provenance+"\n";++members;
+        }
+        if(members==1)shared=reader.evidence_path();else {pooled_header.bam_sha=sha256_text(provenance);pooled_header.provenance=provenance;}
+      }
       samples.push_back(std::make_unique<Entity>(
           input.sample, input.sample, "sample",
-          stage / "samples" / input.sample, options, min_depth));
+          stage / "samples" / input.sample, options, min_depth,options.genotype?&pooled_header:nullptr,shared));
       group.push_back(n);
     } else
       group.push_back(it->second);
   }
   FASTAReader ref(reference);
   FASTASequence sequence;
-  while (ref.next(sequence))
-    for (size_t pos = 0; pos < sequence.sequence.size(); ++pos) {
-      std::vector<Cell> pooled(samples.size());
-      std::vector<char> fixed(samples.size(), 'N');
-      std::vector<bool> conflict(samples.size(), false),
-          mixed(samples.size(), false);
-      for (size_t j = 0; j < inputs.size(); ++j) {
-        auto input = readers[j]->next();
-        if (!input || input->first.first != sequence.id ||
-            input->first.second != pos + 1)
-          throw std::runtime_error(
-              "C5 audit coordinates differ from reference: " +
-              inputs[j].library);
-        auto decision = decide(input->second, min_depth, options);
-        if (decision.majority != input->second.called)
-          throw std::runtime_error("C5 call differs from its support: " +
-                                   inputs[j].library);
-        libraries[j]->emit(sequence.id, pos, decision);
-        auto g = group[j];
-        pooled[g] += input->second;
-        mixed[g] = mixed[g] || decision.mixed;
-        if (decision.fixed) {
-          if (fixed[g] != 'N' && fixed[g] != decision.masked)
-            conflict[g] = true;
-          fixed[g] = decision.masked;
-        }
-      }
-      for (size_t j = 0; j < samples.size(); ++j)
-        samples[j]->emit(
-            sequence.id, pos,
-            decide(pooled[j], min_depth, options, conflict[j], mixed[j]));
-      if (pos + 1 == sequence.sequence.size())
-        for (auto *entities : {&libraries, &samples})
-          for (auto &entity : *entities)
-            entity->finish_contig(sequence.id);
+  const bool contig_parallel=options.genotype&&options.contig_parallel&&options.threads>1&&only_contig.empty();
+  if(contig_parallel) {
+    ContigOffsets index;for(auto& reader:readers)index.push_back(reader->contig_offsets());
+    std::vector<FASTASequence> sequences;std::vector<std::string> names;
+    while(ref.next(sequence)){names.push_back(sequence.id);sequences.push_back(sequence);}
+    for(const auto& entry:index){if(entry.size()!=names.size())throw std::runtime_error("C5/reference contig mismatch");for(const auto& name:names)if(!entry.count(name))throw std::runtime_error("missing C5 contig");}
+    std::vector<WriteParts> spools(names.size());std::vector<std::exception_ptr> errors(names.size());
+    auto local_options=options;local_options.threads=1;local_options.report=false;
+    const auto work=stage/"contig_recount_spool";fs::create_directories(work);
+    #pragma omp parallel for num_threads(options.threads) schedule(dynamic,1)
+    for(size_t ci=0;ci<names.size();++ci)try {
+      write(work/std::to_string(ci),inputs,reference,min_depth,local_options,&spools[ci],names[ci],&index,&sequences[ci]);
+    } catch(...){errors[ci]=std::current_exception();}
+    for(size_t ci=0;ci<names.size();++ci) {
+      if(errors[ci])std::rethrow_exception(errors[ci]);
+      for(size_t j=0;j<libraries.size();++j)libraries[j]->merge(*spools[ci].libraries[j]);
+      for(size_t j=0;j<samples.size();++j)samples[j]->merge(*spools[ci].samples[j]);
+      fs::remove_all(work/std::to_string(ci));
     }
-  for (auto &reader : readers)
+    fs::remove(work);
+  }
+  bool used_reference=false;
+  auto next_reference=[&](){
+    if(!selected_reference)return ref.next(sequence);
+    if(used_reference)return false;sequence=*selected_reference;used_reference=true;return true;
+  };
+  while (next_reference()) {
+    if(!only_contig.empty()&&sequence.id!=only_contig)continue;
+    // Bound evidence memory independently of contig length. Read and emit in
+    // reference order; only likelihood work touches these independent slots.
+    constexpr size_t tile_size=1024;
+    for(size_t begin=0;begin<sequence.sequence.size();begin+=tile_size) {
+      const size_t count=std::min(tile_size,sequence.sequence.size()-begin);
+      std::vector<std::vector<Cell>> cells(count,std::vector<Cell>(inputs.size())),
+          pooled(count,std::vector<Cell>(samples.size()));
+      std::vector<std::vector<Decision>> library_calls(count,std::vector<Decision>(inputs.size())),
+          sample_calls(count,std::vector<Decision>(samples.size()));
+      std::vector<std::exception_ptr> errors(count);
+      for(size_t k=0;k<count;++k)for(size_t j=0;j<inputs.size();++j) {
+        auto input=readers[j]->next();
+        if(!input || input->first.first!=sequence.id || input->first.second!=begin+k+1)
+          throw std::runtime_error("C5 audit coordinates differ from reference: "+inputs[j].library);
+        cells[k][j]=std::move(input->second);
+      }
+      #pragma omp parallel for num_threads(options.threads) schedule(dynamic,16)
+      for(size_t k=0;k<count;++k) {
+        try {
+          std::vector<char> fixed(samples.size(),'N');
+          std::vector<bool> conflict(samples.size(),false),mixed(samples.size(),false);
+          for(size_t j=0;j<inputs.size();++j) {
+            auto& decision=library_calls[k][j];
+            decision=decide(cells[k][j],min_depth,options);
+            if((options.genotype?decision.masked:decision.majority)!=cells[k][j].called)
+              throw std::runtime_error("C5 call differs from its support: "+inputs[j].library);
+            auto g=group[j];
+            pooled[k][g]+=cells[k][j];
+            mixed[g]=mixed[g]||decision.mixed;
+            if(decision.fixed) {
+              if(fixed[g]!='N'&&fixed[g]!=decision.masked)conflict[g]=true;
+              fixed[g]=decision.masked;
+            }
+          }
+          for(size_t j=0;j<samples.size();++j)
+            sample_calls[k][j]=decide(pooled[k][j],min_depth,options,conflict[j],mixed[j]);
+        } catch(...) {errors[k]=std::current_exception();}
+      }
+      for(size_t k=0;k<count;++k) {
+        if(errors[k])std::rethrow_exception(errors[k]);
+        for(size_t j=0;j<libraries.size();++j)libraries[j]->emit(sequence.id,begin+k,library_calls[k][j]);
+        for(size_t j=0;j<samples.size();++j)samples[j]->emit(sequence.id,begin+k,sample_calls[k][j]);
+      }
+    }
+    for(auto* entities:{&libraries,&samples})for(auto& entity:*entities)entity->finish_contig(sequence.id);
+  }
+  if(!contig_parallel)for (auto &reader : readers)
     if (reader->next())
       throw std::runtime_error("extra C5 audit positions");
   for (auto *entities : {&libraries, &samples})
     for (auto &entity : *entities)
       entity->close();
+  recount_phase.stop();
+  timing::Phase report_phase("reports");
+  if(parts){parts->libraries=std::move(libraries);parts->samples=std::move(samples);return {};}
   return options.report ? report(stage, libraries, samples, options) : Result{};
 }
 } // namespace amber::samples
