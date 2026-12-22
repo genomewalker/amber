@@ -2289,7 +2289,8 @@ int run_bin2(const Bin2Config& config) {
         const auto t_decon = std::chrono::steady_clock::now();
         if (run_qb && bin2_checkm_est.has_marker_sets()) {
             run_qb->set_embeddings(&run_emb);
-            run_qb->decontaminate(run_labels, leiden_config, 0.0f);
+            run_qb->decontaminate(run_labels, leiden_config, 0.0f, tag);
+            run_qb->retain_fine_children(run_labels, run_edges, leiden_config);
         }
         dump_labels("s2_decontam_run" + tag, contigs, run_labels);
         std::cerr << ("[timer] " + run_label + " leiden_s=" + std::to_string(t_cluster) + " decontam_s=" +
@@ -2571,7 +2572,8 @@ int run_bin2(const Bin2Config& config) {
         if (qb_ptr && bin2_checkm_est.has_marker_sets()) {
             log.info("Phase 4: chimeric decontamination (iterative, no completeness floor)");
             qb_ptr->set_embeddings(&embeddings);
-            int n_after = qb_ptr->decontaminate(labels, leiden_config, 0.0f);
+            qb_ptr->decontaminate(labels, leiden_config, 0.0f);
+            int n_after = qb_ptr->retain_fine_children(labels, edges, leiden_config);
             log.info("Phase 4 done: " + std::to_string(n_after) + " clusters");
         }
         log.info("Leiden found " + std::to_string(result.num_clusters) + " clusters (modularity=" +

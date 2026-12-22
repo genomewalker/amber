@@ -6,6 +6,7 @@
 
 #include "leiden_backend.h"
 #include "marker_index.h"
+#include "phase4a_diag.h"
 
 #include <array>
 #include <deque>
@@ -140,8 +141,12 @@ public:
     // Splits bins >= min_completeness% CheckM completeness with > 5.5% contamination.
     // Requires build_adjacency() to have been called (guaranteed after cluster()).
     // Modifies labels in-place; returns updated cluster count.
+    // diag_run: encoder-run tag; when non-empty, Phase 4A writes its diagnostic records (phase4a_diag.h).
     int decontaminate(std::vector<int>& labels, const LeidenConfig& config,
-                      float min_completeness = 85.0f);
+                      float min_completeness = 85.0f, const std::string& diag_run = "");
+
+    int retain_fine_children(std::vector<int>& labels, const std::vector<WeightedEdge>& edges,
+                             const LeidenConfig& config);
 
     // Set per-contig embedding matrix (must match node ordering used in cluster()).
     // Used by Phase 4C curvature decontamination.
@@ -197,7 +202,8 @@ protected:
         std::vector<int> labels,
         int n_communities,
         const LeidenConfig& effective_config,
-        float min_completeness = 0.0f);
+        float min_completeness = 0.0f,
+        Phase4aDiag* diag = nullptr);
 
     // Phase 4M: marker-direct contig eviction.
     // For each contaminated bin, finds duplicate SCG marker carriers and evicts

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <map>
 #include <random>
 #include <iostream>
 #include <cmath>
@@ -130,7 +131,8 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
     std::vector<int> labels,
     int n_communities,
     const LeidenConfig& effective_config,
-    float min_completeness) {
+    float min_completeness,
+    Phase4aDiag* diag) {
 
     std::vector<CommQuality> comm_q;
     init_comm_quality(labels, n_communities, comm_q);
@@ -143,12 +145,23 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
     int original_n_communities = n_communities;
 
     for (int c = 0; c < original_n_communities; ++c) {
+        if (diag) diag->scanned++;
         const auto& nodes = cluster_nodes[c];
         if ((int)nodes.size() <= 1) continue;
 
         long long total_bp = 0;
         for (int v : nodes) total_bp += static_cast<long long>(node_sizes_[v]);
         if (total_bp < 400000LL) continue;
+
+        // Diagnostic record for a triggered cluster (one per exit). Pre-proposal fields are NA.
+        std::string d_parent;
+        auto d_exit = [&](const std::string& exit, const std::string& proposal) {
+            if (!diag) return;
+            diag->exits[exit]++;
+            diag->emit("event\t" + diag->run + "\t" + std::to_string(diag->iteration) + "\t" + std::to_string(c) +
+                       "\t" + d_parent + "\t" + exit + "\t" + proposal);
+        };
+        const std::string d_na = "NA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA\tNA";
 
         // Decide whether to attempt a split, using the same objective family
         // for trigger, fragmentation guard, and acceptance.
@@ -168,6 +181,16 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
         }
 
         n_contaminated++;
+        if (diag) {
+            diag->triggered++;
+            std::vector<std::string> d_names;
+            d_names.reserve(nodes.size());
+            for (int v : nodes) d_names.push_back((*node_names_)[v]);
+            d_parent = diag->hash_members(d_names) + "\t" + std::to_string(nodes.size()) + "\t" +
+                       std::to_string(total_bp) + "\t" +
+                       (use_checkm ? std::to_string(parent_q.completeness) + "\t" + std::to_string(parent_q.contamination)
+                                   : std::string("NA\tNA"));
+        }
         std::unordered_map<int, int> local_id;
         local_id.reserve(nodes.size());
         for (int i = 0; i < (int)nodes.size(); ++i) local_id[nodes[i]] = i;
@@ -180,7 +203,7 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
                     sub_edges.push_back({local_id[v], it->second, static_cast<float>(w)});
             }
         }
-        if (sub_edges.empty()) continue;
+        if (sub_edges.empty()) { d_exit("empty_edges", d_na); continue; }
 
         LeidenConfig sub_config = effective_config;
         sub_config.use_initial_membership = false;
@@ -219,14 +242,16 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
                 break;
             }
         }
-        if (!found) continue;
+        if (!found) { d_exit("no_split", d_na); continue; }
+        const std::string d_res = std::to_string(sub_config.resolution) + "\t" + std::to_string(sub_result.num_clusters);
+        const std::string d_na8 = "NA\tNA\tNA\tNA\tNA\tNA\tNA\tNA";
 
         // --- Fragmentation guard (same objective family as trigger) ---
         if (use_checkm) {
             // Guard in bp-space: limit children to 2 + floor(parent_bp / min_viable_bp),
             // capped at 12. Also require >= 2 children above the size threshold.
             int max_children = max_children_pre;
-            if (sub_result.num_clusters > max_children) continue;
+            if (sub_result.num_clusters > max_children) { d_exit("child_cap", d_res + "\t" + d_na8); continue; }
 
             // Count viable children and spill bp.
             std::vector<long long> sub_bp(sub_result.num_clusters, 0);
@@ -239,8 +264,11 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
                 if (sub_bp[sc] >= qconfig_.restart_min_viable_bp) viable_children++;
                 else spill_bp += sub_bp[sc];
             }
-            if (viable_children < 2) continue;
-            if (static_cast<float>(spill_bp) / total_bp > 0.25f) continue;
+            const std::string d_guard = d_res + "\t" + std::to_string(viable_children) + "\t" +
+                                        std::to_string(static_cast<float>(spill_bp) / total_bp);
+            const std::string d_na6 = "NA\tNA\tNA\tNA\tNA\tNA";
+            if (viable_children < 2) { d_exit("viable_lt2", d_guard + "\t" + d_na6); continue; }
+            if (static_cast<float>(spill_bp) / total_bp > 0.25f) { d_exit("spill", d_guard + "\t" + d_na6); continue; }
 
             // --- CheckM acceptance ---
             // Two modes based on parent contamination level:
@@ -258,7 +286,8 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
 
             float wcont = 0.0f, wcomp = 0.0f;
             int child_hq = 0;
-            bool any_clean_child = false;
+            bool any_clean_child = false, any_mq_child = false;
+            std::string d_children;
             for (int sc = 0; sc < sub_result.num_clusters; ++sc) {
                 if (sub_bp[sc] < qconfig_.restart_min_viable_bp) continue;
                 std::vector<std::string> sub_names;
@@ -271,20 +300,34 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
                 wcomp += frac * sq.completeness;
                 if (sq.completeness >= 90.0f && sq.contamination <= 5.0f) child_hq++;
                 if (sq.contamination < 5.0f) any_clean_child = true;
+                if (is_mq_or_better(sq.completeness, sq.contamination)) any_mq_child = true;
+                if (diag)
+                    d_children += (d_children.empty() ? "" : ";") + std::to_string(sub_bp[sc]) + ":" +
+                                  std::to_string(sq.completeness) + ":" + std::to_string(sq.contamination) + ":" +
+                                  diag->hash_members(sub_names);
             }
 
             bool accept;
+            std::string d_reason, d_flags;
             if (parent_q.contamination >= 15.0f) {
                 // Chimeric purification: accept if we produce a clean child or
                 // achieve a large absolute contamination reduction.
                 accept = any_clean_child ||
                          (wcont <= parent_q.contamination - 10.0f);
+                d_reason = accept ? "accept_purify" : "reject";
+                d_flags = "NA\tNA\tNA";
             } else {
-                // Near-HQ preservation: conservative.
-                accept = (child_hq > parent_hq) ||
-                         (wcont <= parent_q.contamination - 1.0f &&
-                          wcomp >= parent_q.completeness - 2.0f);
+                // Near-HQ preservation: the original rule (legacy), or a below-MQ parent with an MQ viable child.
+                const NearHqDecision dec = near_hq_decision(child_hq, parent_hq, wcont, wcomp, parent_q.completeness,
+                                                            parent_q.contamination, any_mq_child);
+                accept = dec.accept;
+                d_reason = dec.changed ? "mq_gain"
+                           : !dec.legacy ? "reject"
+                           : child_hq > parent_hq ? "accept_hq" : "accept_near_hq";
+                d_flags = std::to_string(dec.legacy) + "\t" + std::to_string(dec.extra) + "\t" + std::to_string(dec.changed);
             }
+            d_exit(d_reason, d_guard + "\t" + std::to_string(wcont) + "\t" + std::to_string(wcomp) + "\t" + d_flags +
+                                 "\t" + (d_children.empty() ? "NA" : d_children));
             if (!accept) continue;
 
             std::vector<int> sc_to_global(sub_result.num_clusters);
@@ -303,7 +346,7 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
                       << ") into " << sub_result.num_clusters << " parts\n";
         } else {
             // --- Proxy acceptance: dup_excess must decrease ---
-            if (sub_result.num_clusters > comm_q[c].dup_excess + 2) continue;
+            if (sub_result.num_clusters > comm_q[c].dup_excess + 2) { d_exit("proxy_cap", d_res + "\t" + d_na8); continue; }
 
             std::vector<CommQuality> sub_q(sub_result.num_clusters);
             for (int i = 0; i < (int)nodes.size(); ++i) {
@@ -318,7 +361,8 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
             for (auto& cq : sub_q)
                 for (int m = 0; m < MAX_MARKER_TYPES; ++m)
                     if (cq.cnt[m] > 1) new_dup += cq.cnt[m] - 1;
-            if (new_dup >= comm_q[c].dup_excess) continue;
+            if (new_dup >= comm_q[c].dup_excess) { d_exit("proxy_reject", d_res + "\t" + d_na8); continue; }
+            d_exit("proxy_accept", d_res + "\t" + d_na8);
 
             std::vector<int> sc_to_global(sub_result.num_clusters);
             sc_to_global[0] = c;
@@ -339,6 +383,7 @@ std::pair<std::vector<int>, int> QualityLeidenBackend::run_phase2(
     std::cerr << "[QualityLeiden] Phase 2: " << n_contaminated
               << " contaminated, " << n_split << " split, "
               << n_communities << " total\n";
+    if (diag) diag->summary();
 
     return {std::move(labels), n_communities};
 }
@@ -786,20 +831,86 @@ ClusteringResult QualityLeidenBackend::cluster(const std::vector<WeightedEdge>& 
     return result;
 }
 
+// Use the full graph for the fine partition so neighbors outside a mixed bin
+// can inform the cut. Only reassign contigs from within their original parent.
+int QualityLeidenBackend::retain_fine_children(std::vector<int>& labels,
+                                               const std::vector<WeightedEdge>& edges,
+                                               const LeidenConfig& config) {
+    int count = compact_labels(labels);
+    if (!checkm_est_ || !node_names_ || !checkm_est_->has_marker_sets()) return count;
+
+    std::vector<std::vector<int>> parents(count);
+    for (int i = 0; i < n_nodes_; ++i)
+        if (labels[i] >= 0) parents[labels[i]].push_back(i);
+
+    auto quality = [&](const std::vector<int>& members) {
+        std::vector<std::string> names;
+        names.reserve(members.size());
+        for (int node : members) names.push_back((*node_names_)[node]);
+        return checkm_est_->estimate_bin_quality(names);
+    };
+    auto size_bp = [&](const std::vector<int>& members) {
+        long long bp = 0;
+        for (int node : members) bp += static_cast<long long>(node_sizes_[node]);
+        return bp;
+    };
+
+    std::vector<int> fine;
+    for (const auto& parent : parents) {
+        if (size_bp(parent) < 2 * qconfig_.restart_min_viable_bp) continue;
+        const auto pq = quality(parent);
+        if (pq.completeness < 50.0f || pq.contamination < 10.0f) continue;
+        if (fine.empty()) {
+            QualityLeidenBackend proposer;
+            proposer.set_marker_index(marker_index_);
+            proposer.set_checkm_estimator(checkm_est_, node_names_);
+            auto fine_quality = qconfig_;
+            fine_quality.skip_phase2 = true;
+            proposer.set_quality_config(fine_quality);
+            auto fine_config = config;
+            fine_config.resolution *= 10.0f;
+            fine = proposer.cluster(edges, n_nodes_, fine_config).labels;
+        }
+
+        std::map<int, std::vector<int>> children;
+        for (int node : parent)
+            if (fine[node] >= 0) children[fine[node]].push_back(node);
+        for (const auto& entry : children) {
+            const auto& child = entry.second;
+            if (child.size() == parent.size() || size_bp(child) < qconfig_.restart_min_viable_bp) continue;
+            const auto cq = quality(child);
+            if (cq.completeness < 50.0f || cq.contamination >= 10.0f) continue;
+            for (int node : child) labels[node] = count;
+            ++count;
+            std::cerr << "[QualityLeiden] Retained fine child: parent "
+                      << pq.completeness << "/" << pq.contamination << ", child "
+                      << cq.completeness << "/" << cq.contamination << "\n";
+        }
+    }
+    return compact_labels(labels);
+}
+
 int QualityLeidenBackend::decontaminate(std::vector<int>& labels,
                                         const LeidenConfig& config,
-                                        float min_completeness) {
+                                        float min_completeness,
+                                        const std::string& diag_run) {
     if (!checkm_est_ || !node_names_ || !checkm_est_->has_marker_sets())
         return compact_labels(labels);
 
-    // Phase 4A: iterative graph-based Leiden splitting.
+    // Phase 4A: iterative graph-based Leiden splitting. With a run tag, every triggered cluster's exit is recorded.
+    std::unique_ptr<Phase4aDiag> diag;
+    if (!diag_run.empty()) diag = std::make_unique<Phase4aDiag>(diag_run);
     int n = compact_labels(labels);
+    int iterations = 0;
     for (int iter = 0; iter < 3; ++iter) {
-        auto [new_labels, new_n] = run_phase2(std::move(labels), n, config, 0.0f);
+        if (diag) diag->begin_iteration(iter);
+        auto [new_labels, new_n] = run_phase2(std::move(labels), n, config, 0.0f, diag.get());
         labels = std::move(new_labels);
+        iterations++;
         if (new_n == n) break;
         n = new_n;
     }
+    if (diag) diag->done(iterations);
 
     // Phase 4E: extended-neighborhood Leiden re-clustering.
     // Runs Leiden on bin contigs + 1-hop kNN neighbors. External neighbors
