@@ -2,262 +2,166 @@
 
 ## Damage model
 
-Post-mortem deamination hydrolytically removes the amine group from cytosine, converting it to uracil (sequenced as thymine). The reaction preferentially affects single-stranded overhangs at fragment termini, giving a characteristic gradient of C→T substitutions at 5′ ends and (in double-stranded libraries) complementary G→A substitutions at 3′ ends [Briggs et al. 2007]. The rate follows exponential decay from the terminus:
-
-$$\delta(p) = d \cdot e^{-\lambda p}$$
-
-where *d* is the damage amplitude at position 0 (≈ the C→T rate at the outermost base) and λ is the decay constant (typically 0.2–0.6 nats/position). AMBER estimates these parameters per contig by maximum likelihood from the observed C→T and G→A rates at each terminal position.
-
----
+Post-mortem deamination converts cytosine to uracil, which is sequenced as thymine. It occurs mostly in the single-stranded overhangs at fragment ends, giving a gradient of C→T substitutions at 5′ ends and (in double-stranded libraries) complementary G→A substitutions at 3′ ends [Briggs et al. 2007]. The binning decay feature describes the first five positions at each end.
+For the substitution rate r at distance p (outermost position zero), the
+fitted curve is r(p) = 0.01 + d exp(−λp). The [feature definitions](aDNA-Features.md)
+give the smoothing and fit. The consensus caller estimates separate error
+profiles for each library.
 
 ## Per-read ancient probability
 
-For each mapped read *r*, AMBER computes a per-read posterior **p_ancient** using a log-likelihood ratio over terminal positions:
-
-$$\text{LLR}(r) = \sum_{i \in \text{5′ terminal}} \log \frac{P(b_i \mid \text{ancient}, \delta(i))}{P(b_i \mid \text{modern})} + \sum_{j \in \text{3′ terminal}} \log \frac{P(b_j \mid \text{ancient}, \delta(j))}{P(b_j \mid \text{modern})}$$
-
-At a cytosine position *i* with sequenced base *b*:
-
-$$P(b = T \mid \text{ancient}, \delta(i)) = \delta(i) \cdot (1-\epsilon) + (1-\delta(i)) \cdot \frac{\epsilon}{3}$$
-$$P(b = C \mid \text{ancient}, \delta(i)) = (1-\delta(i)) \cdot (1-\epsilon)$$
-
-where ε is the base quality error probability. The modern likelihood assumes no damage (δ = 0).
-
-The LLR is converted to a posterior by Bayesian update from sample-level prior π₀:
-
-$$p_{\text{ancient}}(r) = \sigma\!\left(\text{logit}(\pi_0) + \text{LLR}(r)\right)$$
-
-Reads with p_ancient > 0.8 are classified as **confident ancient**; < 0.2 as **confident modern**; 0.2–0.8 as **ambiguous**.
-
----
-
-## aDNA feature vector (20 dimensions)
-
-Beyond the 128-dimensional encoder output, each contig carries a 20-dimensional aDNA feature vector:
-
-### Damage profile (10 dims)
-Position-specific terminal damage rates estimated by pooling all reads mapped to the contig:
-
-$$\hat{\delta}_{\text{5′},p} = \frac{\sum_r \mathbb{1}[b_{r,p} = T, \text{ref} = C]}{\sum_r \mathbb{1}[\text{ref} = C, \text{coverage at } p]}$$
-
-Positions 1–5 from the 5′ end (C→T) and positions 1–5 from the 3′ end (G→A). Default: 0.5 (uninformative prior) for contigs with insufficient coverage.
-
-Soft-clip offsets from the CIGAR string are applied before computing rates to exclude adapter bases.
-
-### Decay parameters (2 dims)
-λ₅ and λ₃ from fitting the per-position rates:
-
-$$\hat{\lambda} = \arg\min_\lambda \sum_{p=1}^{P} \left(\hat{\delta}_p - d \cdot e^{-\lambda p}\right)^2$$
-
-### Fragment length (2 dims)
-Mean and standard deviation of aligned read lengths for reads mapped to the contig. Ancient reads are typically 50–100 bp; modern reads 150–300 bp.
-
-### Damage-stratified coverage (2 dims)
-Log-normalised coverage from **confident-ancient reads** (p_ancient > 0.6) and **confident-modern reads** (p_ancient < 0.4): `log1p(cov_ancient)/5` and `log1p(cov_modern)/5`. A truly ancient genome has high cov_ancient and low cov_modern; a modern genome the reverse.
-
-### Mismatch spectrum (4 dims)
-Four terminal mismatch rates: T→C at 5′, C→T at 3′, other mismatches at 5′, other mismatches at 3′. These complement the primary C→T / G→A damage signal with broader coverage of substitution patterns at fragment termini.
-
----
-
-## SCG-supervised damage-aware InfoNCE
-
-### Positive pairs and SCG hard negatives
-
-AMBER extends COMEBin's self-supervised InfoNCE with two modifications. Positive pairs are the **6 augmented views of the same contig** (3 coverage subsampling levels × 2 feature-noise intensities), identical to COMEBin. The two extensions concern the *denominator*:
-
-**Modification 1: SCG hard negatives.** Single-copy marker genes (SCGs) are typically present exactly once per genome. Two contigs both containing the same SCG are therefore likely from *different* genomes, making them high-confidence (though not guaranteed) negative pairs. AMBER amplifies these pairs in the denominator by a factor α (default 2.0), providing stronger repulsion for contigs that embeddings might otherwise conflate:
-
-$$w_{ij}^{\text{SCG}} = \begin{cases} \alpha & \text{if } M(i) \cap M(j) \neq \emptyset \\ 1.0 & \text{otherwise} \end{cases}$$
-
-SCG membership is determined by HMM profile search with HMMER3 against `checkm_markers_only.hmm` (206 CheckM universal bacterial and archaeal marker profiles).
-
-### Six augmented views
-
-Six views per contig are constructed:
-- 3 coverage subsampling levels (33%, 66%, 100% of reads)
-- 2 feature noise intensities (low and medium Gaussian noise on TNF and coverage)
-
-All 6 views pass through the shared MLP encoder (138→2048→2048→2048→128, n_layer=3, BatchNorm+LeakyReLU, L2-normalised).
-
-### InfoNCE loss with combined weights
-
-$$\mathcal{L} = -\frac{1}{BV} \sum_{i} \log \frac{\exp(\text{sim}(z_i, z_{i^+})/\tau)}{\sum_{k \neq i} w_{ik} \cdot \exp(\text{sim}(z_i, z_k)/\tau)}$$
-
-where τ = 0.1 and *w_ik* = max(*w_ik*^SCG, *w_ik*^damage) — SCG hard negatives always win over damage down-weighting.
-
-### Damage-aware negative weighting
-
-Standard contrastive learning treats all negatives equally. For ancient DNA this is wrong: a contig pair where one member is ancient and the other is modern from the same environment should not be strongly repelled. AMBER downweights such negatives by *w_ij* ∈ [*w*_min, 1]:
-
-$$w_{ij} = 1 - \lambda_{\text{att}} \cdot c_i c_j \cdot \left(1 - f_{\text{compat}}(i, j)\right)$$
-
-*Confidence* — *c_i = n_{eff,i} / (n_{eff,i} + n_0)* where *n_eff* is the Kish effective read depth and *n_0* = 60 is the half-saturation constant. Contigs with few reads get low confidence and weights close to 1 (effectively standard negatives).
-
-*Compatibility* — *f*_compat combines two signals:
-1. *f_raw* = exp(−|δ_i − δ_j| / 0.2): similar terminal damage rates → compatible
-2. *f_panc* = exp(−0.5 · z²) where z = |p_anc,i − p_anc,j| / √(var_i + var_j + τ²)
-
-$$f_{\text{compat}} = \frac{f_{\text{raw}} + f_{\text{panc}}}{2}$$
-
-When *w_ij* < 1, the gradient pushing *i* and *j* apart is reduced. The encoder cannot use damage state as a discriminative feature, so ancient and modern strains of the same genome stay together.
-
-### Encoder restarts
-
-With `--encoder-restarts N`, *N* independent encoders are trained with different random seeds. The consensus kNN graph averages their edge weights before Leiden clustering, reducing sensitivity to any single unlucky initialisation.
-
----
-
-## CGR features (9 dims)
-
-Chaos Game Representation (CGR) plots k-mer frequencies in a unit square. AMBER computes CGR at three resolutions (16×16, 32×32, 64×64) and extracts three metrics at each:
-
-- **Entropy:** Shannon entropy of the normalised CGR image — captures global sequence complexity
-- **Occupancy:** Fraction of non-zero cells — correlates with genomic diversity
-- **Lacunarity:** Gap structure in the CGR image — sensitive to repetitive sequences and GC content
-
-The slopes of these metrics across resolutions (16→32→64) capture how composition scales with k-mer length, giving a scale-invariant fingerprint of genomic composition.
-
----
-
-## kNN graph and Leiden clustering
-
-After encoding, AMBER builds a **kNN graph** using HNSW approximate nearest neighbours [Malkov & Yashunin 2018]. For each contig *i*, the *k* most similar contigs by cosine distance in the 157-dim embedding space are connected with edge weight:
-
-$$w_{ij} = \exp\!\left(-\frac{d_{ij}}{bw}\right)$$
-
-where *d_ij* is the cosine distance and *bw* = 0.2 is the bandwidth. SCG-sharing contigs receive an additional penalty: *w'_ij = w_ij · exp(−3 · n_shared_markers)*. This prevents single-copy marker genes from bridging contigs that belong to different genomes.
-
-Leiden clustering [Traag et al. 2019] is run with **resolution sweep** over [0.5, 5.0] and 25 random seeds per resolution. The partition maximising the SCG quality score:
-
-$$Q = 10^8 \cdot n_{\text{strict-HQ}} + 10^5 \cdot n_{\text{pre-HQ}} + 10^3 \cdot n_{\text{MQ}} + \text{mean completeness}$$
-
-is selected, where strict-HQ = completeness ≥ 90% and contamination < 5%, pre-HQ ≥ 72%/5%, MQ ≥ 50%/10%.
-
-**Completeness and contamination are estimated entirely in C++ from SCG counts** — no external CheckM2 call is made during clustering.
-
----
-
-## Contamination splitting (Phase 2)
-
-For each bin with *dup_excess* > 0 (more duplicate SCGs than expected):
-
-1. Extract the subgraph of all contigs in the bin
-2. Re-run Leiden at 3× the current resolution
-3. If the split reduces total *dup_excess*, accept it
-
-This iteratively peels off contaminating contigs without global re-clustering.
-
----
-
-## Near-HQ rescue (Phase 3)
-
-Bins at 75–90% estimated completeness recruit missing-marker contigs from kNN neighbours:
-
-1. Identify SCGs absent from the target bin
-2. Find all contigs carrying those markers via `MarkerIndex`
-3. For each candidate contig: accept if none of its markers are already present in the target (strict no-duplication guarantee)
-4. Reject candidates from large, viable bins (*n_contigs* > 5, *completeness* > 60%) unless they are themselves contaminated
-
----
+The binning damage pass compares two emission models at informative
+terminal positions. The damaged model is fixed, with
+d = 0.01 + 0.3 exp(−0.5p) at both ends, and does not use the fitted curve of
+the contig. If e is the error probability and d the modelled
+deamination probability at that distance, the damaged model assigns
+d(1−e) + (1−d)e/3 to the characteristic substitution and (1−d)(1−e)
+to a match. The background uses e/3 and 1−e, respectively. Let A and M be
+the sums of log likelihoods under these models. The read weight is
+
+```text
+p = 1 / (1 + exp(−clip(A − M, −20, 20)))
+```
+
+An uninformative alignment receives 0.5. The terminal walk distinguishes
+merged molecules from the outer ends of paired reads. Soft clipping
+offsets terminal distance and hard-clipped ends supply no terminal
+evidence. The weights describe the fitted signal and do not date molecules.
+
+## Co-assembly inputs
+
+AMBER computes depth and depth variance for every library, pools damage
+counts by contig and appends the library-specific blocks to the learned
+representation. See [library features](Co-assembly.md#library-features) for
+the shrinkage estimators, depth channels and normalisation. The per-read
+damage weight above and the [placement probability](Co-assembly.md#mixture-fit)
+answer different questions.
+
+## Encoder and graph
+
+Each training example has the complete contig and, by default, five random
+contiguous subsequences. AMBER recomputes coverage and tetranucleotide
+composition on each view. Contigs at the minimum view length have identical
+views. Training drops incomplete batches, so choose a batch size no larger
+than the number of eligible contigs.
+
+InfoNCE compares sibling views with negatives from other contigs. For
+negative similarity s, temperature τ and weight w, the weighted term is
+exp(w s/τ). The marker weight is `--scg-boost` (2.0) for contigs that share
+a marker and 1 otherwise.
+
+### Damage weight on negative pairs
+
+The damage weight uses the pooled profile of each contig. Let D be the mean
+of the smoothed rates at the three outermost positions of both ends, P the
+posterior mean ancient fraction with variance V, and n_eff the effective
+number of informative reads. The weight is 1 if either contig has
+n_eff < 20, if both have D ≤ 0.07, or if both have D > 0.07 and differ by
+less than 0.1. Otherwise
+
+```text
+f_compat = [exp(−|D_i − D_j| / 0.2) + exp(−z² / 2)] / 2
+z = |P_i − P_j| / sqrt(V_i + V_j + 0.001)
+w_damage = clip(1 − λ c_i c_j (1 − f_compat), w_min, 1),  c = n_eff / (n_eff + 60)
+```
+
+with λ = `--damage-lambda` and w_min = `--damage-wmin`, both 0.5.
+
+The default loss takes the larger of the marker and damage weights. The
+marker weight is at least 1 and the damage weight at most 1, so the damage
+weight has no effect on training with the default options. It is active
+with `--no-scg-infonce` or `--scg-supcon`. With `--damage-push` the marker
+weight still multiplies the similarity, and discordant pairs receive a
+second weight 1 + λ c_i c_j (1 − f_compat), added to the logit as its log.
+
+### Neighbour graph and clustering
+
+For each encoder restart, AMBER constructs an HNSW neighbour graph
+[Malkov and Yashunin 2020] using squared Euclidean distances. On unit
+vectors these are twice the cosine distances. The edge
+weight is exp(−d/b), where d is that squared distance and b is
+`--bandwidth`. Marker overlap and the
+optional [edge mismatch penalty](Co-assembly.md#library-features) modify
+the graph before Leiden clustering [Traag et al. 2019].
+
+`--resolution` sets the resolution. AMBER runs Leiden once for each of
+`--leiden-restarts` seeds and three more times from the most frequent
+assignment of each contig, then keeps the partition with the highest score:
+
+```text
+Q = 10⁸ N(90,5) + 10⁶ N(75,5) + 5·10⁵ N(72,5) + 10⁴ N(50,10) + 10² N(30,5)
+    + Σ_i (C_i − 5 T_i) / 10⁴
+```
+
+N(c,t) counts bins of at least 200 kb with internal completeness of at
+least c% and contamination of at most t%, and C_i and T_i are those
+estimates for bin i. Bins with 75–90% completeness and below 5%
+contamination then recruit neighbours that carry missing markers, and
+contaminated bins are split or lose outlying contigs. Each encoder restart produces a partition. Internal consensus
+uses the fraction of these partitions in which two contigs share a bin,
+with `--consensus-threshold` controlling edge retention. Combining archives
+from separate invocations uses the different denominator below.
 
 ## `amber resolve` — co-binning consensus
 
-Given *R* independent AMBER runs (each producing a `run.abin` archive), `amber resolve` builds a **co-binning affinity graph** and re-clusters it.
+Given *R* AMBER runs (each producing a `run.abin` archive), `amber resolve` builds a **co-binning affinity graph** and re-clusters it.
 
 ### Co-binning affinity
 
 For each pair of contigs (*i*, *j*), let:
 - *E_ij* = number of runs in which *i* and *j* are assigned to the **same bin**
-- *R_i* = number of runs in which contig *i* received **any** bin assignment
+- *R_i* = number of runs supplying an embedding for contig *i*, including runs where it was unbinned
 
 The per-pair affinity is:
 
 $$p_{\text{cobin}}(i,j) = \frac{E_{ij}}{\min(R_i,\, R_j)}$$
 
-The denominator *min(R_i, R_j)* rather than *R* matters: if a short contig is unbinned in some runs, dividing by *R* would suppress its affinity with its true bin-mates.
+A contig present in an archive with an embedding counts towards the denominator even when unbinned. Only pairs with a shared non-negative label in a run contribute to the numerator.
 
 ### Consensus clustering
 
-An affinity graph is built with edge weight *p_cobin(i,j)* for all pairs with *E_ij* > 0. Leiden is then run on this graph with the same SCG-guided quality protocol as `amber bin`, and the partition maximising the SCG quality score is returned.
+AMBER retains pairs at or above `--min-cobin-frac` (default 2/3). For mean embeddings $\bar{x}_i$ and bandwidth $b$, the edge weight is
 
-With 3 runs the reliable bin core is recovered; with ≥ 5 runs, borderline bins accumulate enough co-binning evidence to appear in the consensus.
+$$w_{ij}=p_{\text{cobin}}(i,j)\exp(-\|\bar{x}_i-\bar{x}_j\|_2/b).$$
+
+Leiden partitions are ranked by an internal marker score. Increasing the number of input runs can change the partition in either direction.
 
 ---
 
 ## EM deconvolution (`amber deconvolve`)
 
-AMBER models the mapped BAM as a mixture of two read populations:
+AMBER estimates a mixture of two components using terminal base observations. The optional length model adds fragment-length evidence. The E-step estimates component probabilities given the observations. The M-step updates the mixture fraction and, unless `--fixed-damage` is enabled, the damage parameters.
 
-- **Ancient**: high terminal damage δ(p), short fragment length *l* ~ Normal(μ_a, σ_a)
-- **Modern**: low damage, longer *l* ~ Normal(μ_m, σ_m)
+A high posterior for the component labelled `ancient` indicates support under this model. It does not establish a date. See the [polishing command](Co-assembly.md#polishing-command) for a consensus across all molecules.
 
-Fragment length parameters (μ_a, σ_a, μ_m, σ_m) are estimated once from the fragment length histogram before the loop. Damage parameters (d, λ) are initialised from the full BAM and then jointly updated with π in each M-step.
+## Damage in the assembly sequence
 
-**E-step:** For each read *r* compute soft assignment:
+If a reference carries T at a site where the original base was C, a deaminated read carrying T matches the reference. An undamaged C then appears as a T→C mismatch. Genuine variation and mapping errors can also produce this pattern. There is no universal frequency cutoff for an assembly error.
 
-$$p_a(r) = \frac{\pi_a \cdot P_{\text{damage}}(r \mid a) \cdot P_{\text{length}}(l_r \mid a)}{\pi_a \cdot P(r \mid a) + \pi_m \cdot P(r \mid m)}$$
-
-The damage likelihood marginalises over all terminal C/G positions using the current (d, λ). The length likelihood uses Normal distributions (mode, std).
-
-**M-step:** Jointly update the mixture fraction π_a and the damage parameters (d, λ):
-
-$$\pi_a^{\text{new}} = \frac{\sum_r w_r \cdot p_a(r)}{\sum_r w_r}, \quad w_r = 1 + 0.1 \times n_{\text{damage-zone}}(r)$$
-
-$$\hat{d}(p) = \frac{\sum_r p_a(r) \cdot \mathbf{1}[\text{C→T at pos }p]}{\sum_r p_a(r) \cdot \mathbf{1}[\text{C ref at pos }p]}$$
-
-The exponential model δ(p) = d·e^{−λp} is re-fitted to the weighted per-position rates $\hat{d}(p)$ after each E-step. This corrects the attenuation that arises from initialising d on the mixed (ancient + modern) BAM.
-
-Convergence is declared when both Δπ_a < 0.01 and Δ(amplitude) < 0.005 (max 10 iterations).
-
-**Consensus calling:** Reads with p_a > 0.8 contribute to the ancient consensus; reads with p_a < 0.2 contribute to the modern consensus. Positions with < *min_depth* weighted coverage are masked with N.
-
-**Damage correction (default: on):** The ancient consensus is corrected for assembly-baked damage before writing `ancient_consensus.fa`. Disable with `--no-polish`.
-
----
-
-## Assembly-baked damage
-
-When ancient reads are assembled, the assembler calls each position by majority vote. At positions where many reads begin or end, a large fraction show C→T damage at their 5′ termini. If damage exceeds 50% of reads, the assembler calls T instead of C — incorporating the damaged base into the reference. This is **assembly-baked damage**.
-
-**Consequences:**
-- Ancient reads now *match* the baked-in T → their C→T mismatch goes uncounted
-- Modern reads show T→C mismatches (the reverse direction)
-- Apparent damage rates are **suppressed** at heavily damaged positions
-- The assembled sequence is **wrong** — T where the true genome has C
-
-**When it matters:** Baking occurs when (ancient_fraction × damage_rate) > 0.5. At 40% ancient reads with 10% damage, baking is negligible. At 80% ancient with 30% damage, most terminal positions are baked in.
-
-**How AMBER handles it:** The mismatch spectrum features include both C→T (residual damage) and T→C (baked-in proxy). The encoder learns to combine them: `ct_rate + tc_rate ≈ total terminal mismatch`, recovering the full damage signal regardless of baking. The `amber deconvolve` command corrects baked-in damage when writing the ancient consensus.
+With `--damage-genotype`, AMBER estimates damage profiles from other contigs and evaluates the base evidence at the site. Uncertain positions can remain masked. The separate `--independent-damage` diagnostic uses interior observations as a reference to check terminal mismatches. Inspect the counts and denominators in [the output files](Output-Formats.md).
 
 ---
 
 ## Internal quality estimation
 
-AMBER estimates bin completeness and contamination on-the-fly using the **206-marker CheckM universal single-copy gene set** (`checkm_markers_only.hmm`). No external tools are called during binning.
+The binning quality estimator scores bacterial and archaeal marker sets
+separately. For each marker set it averages the fractions of markers
+present and the excess copy counts per marker across colocation groups.
+It uses the lineage with higher estimated completeness. These scores
+guide clustering. Report external completeness and contamination estimates
+with the tool version, database and selected model.
 
-For each bin *B*:
+## Reassignment and joint base calls
 
-$$\text{completeness}(B) = \frac{|\{m : \text{count}_B(m) \geq 1\}|}{206}$$
-
-$$\text{contamination}(B) = \frac{\sum_m \max(0,\, \text{count}_B(m) - 1)}{\sum_m \text{count}_B(m)}$$
-
-Quality thresholds:
-
-| Tier | Completeness | Contamination |
-|------|-------------|---------------|
-| Strict-HQ | ≥ 90% | < 5% |
-| Pre-HQ | ≥ 72% | < 5% |
-| MQ | ≥ 50% | < 10% |
-
-**CheckM2 is only used post-hoc for external validation**, not during binning.
-
----
+[Fragment reassignment](Co-assembly.md#native-fragment-reassignment) estimates
+competing placements within a library. [Joint calling](Co-assembly.md#joint-calling)
+uses the resulting placement weights in its emissions, combines libraries
+within a sample, and tests for conflicting alleles.
 
 ## References
 
 - Briggs AW et al. (2007) Patterns of damage in genomic DNA sequences from a Neandertal. *PNAS* 104:14616–21.
-- Malkov YA, Yashunin DA (2018) Efficient and robust approximate nearest neighbor search using HNSW. *IEEE TPAMI* 42:824–36.
+- Malkov YA, Yashunin DA (2020) Efficient and robust approximate nearest neighbor search using Hierarchical Navigable Small World graphs. *IEEE TPAMI* 42:824–36.
 - Oord A van den et al. (2018) Representation Learning with Contrastive Predictive Coding. *arXiv* 1807.03748.
 - Traag VA et al. (2019) From Louvain to Leiden: guaranteeing well-connected communities. *Scientific Reports* 9:5233.
-- Wang Z et al. (2024) COMEBin allows effective binning of metagenomic contigs using coverage multi-view encoder. *Nature Communications* 15:1119.
+- Wang Z et al. (2024) Effective binning of metagenomic contigs using contrastive multi-view representation learning. *Nature Communications* 15:585. doi:[10.1038/s41467-023-44290-z](https://doi.org/10.1038/s41467-023-44290-z)
