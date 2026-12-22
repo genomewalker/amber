@@ -29,7 +29,7 @@ static void print_usage(const char* prog) {
     std::cerr << "Version: " << amber::VERSION << "\n\n";
     std::cerr << "Usage: " << prog << " <command> [options]\n\n";
     std::cerr << "Commands:\n";
-    std::cerr << "  bin              Bin contigs (damage-aware contrastive learning)\n";
+    std::cerr << "  bin              Bin contigs (contrastive learning, damage and CGR features)\n";
     std::cerr << "  resolve          Aggregate bins from multiple independent runs\n";
     std::cerr << "  chimera          Detect chimeric contigs and misassemblies\n";
     std::cerr << "  deconvolve       Separate ancient and modern DNA populations (corrects damage)\n";
