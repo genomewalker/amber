@@ -120,7 +120,7 @@ int cmd_resolve(int argc, char** argv) {
                   << "                     --contigs contigs.fa --output out/\n\n"
                   << "Options:\n"
                   << "  --bandwidth       F   embedding similarity bandwidth (default 0.2)\n"
-                  << "  --min-cobin-frac  F   min fraction of runs that must co-bin a pair (default 0.667)\n"
+                  << "  --min-cobin-frac  F   minimum co-binning fraction (default 2/3, inclusive)\n"
                   << "  --restarts        N   total Leiden budget spread across resolution sweep (default 25)\n"
                   << "  --random-seed     N   base seed for Leiden restarts (default 42)\n";
         return help ? 0 : 1;
@@ -240,7 +240,7 @@ int cmd_resolve(int argc, char** argv) {
     for (const auto& [key, cnt] : cobin_count) {
         int i = static_cast<int>(key >> 32);
         int j = static_cast<int>(key & 0xFFFFFFFF);
-        // Denominator: runs that observed BOTH contigs (max possible co-binnings)
+        // Use the smaller of the two observation counts, not their intersection.
         int denom = std::min(E_count[i], E_count[j]);
         if (denom == 0) continue;
         float p_cobin = static_cast<float>(cnt) / denom;
