@@ -31,6 +31,9 @@ public:
     std::vector<std::string> generate(const std::string& contigs_path,
                                       const std::string& output_path);
 
+    // Rehydrate marker accessions from archived HMMER output.
+    std::vector<HMMHit> load_marker_hits(const std::string& domtblout_path);
+
     // Get statistics after generation
     size_t total_orfs() const { return total_orfs_; }
     size_t total_hits() const { return total_hits_; }

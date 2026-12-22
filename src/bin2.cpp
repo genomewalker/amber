@@ -61,6 +61,7 @@
 #include <htslib/faidx.h>
 
 #include "bin2_config.h"
+#include "bin2/io/graph_archive.h"
 
 namespace amber {
 
@@ -1037,13 +1038,13 @@ std::unordered_map<std::string, int64_t> load_contig_lengths(const std::string& 
     return lengths;
 }
 
-int run_bin2(const Bin2Config& config) {
+int run_bin2(const Bin2Config& config, GraphArchive* archive) {
     std::cerr << "[DEBUG] run_bin2 started\n" << std::flush;
     Bin2Logger log(config.verbose);
     std::cerr << "[DEBUG] logger created\n" << std::flush;
 
     // Device selection with --cpu override
-    bool use_gpu = torch::cuda::is_available() && !config.force_cpu;
+    bool use_gpu = !config.force_cpu && torch::cuda::is_available();
     auto device = use_gpu ? torch::kCUDA : torch::kCPU;
 
     log.info("AMBER bin2 v" + std::string(VERSION));
@@ -1305,6 +1306,12 @@ int run_bin2(const Bin2Config& config) {
         return 1;
     }
 
+    if (archive) {
+        if (archive->ordered_names.size() != contigs.size()) throw std::runtime_error("archive contig count mismatch");
+        for (size_t i = 0; i < contigs.size(); ++i)
+            if (archive->ordered_names[i] != contigs[i].first) throw std::runtime_error("archive contig order mismatch");
+    }
+
     // Extract features
     log.info("Extracting features (TNF + CGR + complexity)");
 
@@ -1564,7 +1571,12 @@ int run_bin2(const Bin2Config& config) {
     // SCG hard negative mining. Runs once; original post-training location is guarded.
     std::unordered_map<std::string, std::vector<std::string>> marker_hits_by_contig;
     std::vector<std::string> early_seeds;
-    if (config.seed_file.empty()) {
+    if (archive) {
+        SeedGenerator reader(config.threads, config.hmm_file);
+        reader.load_marker_hits(archive->paths.at("hits"));
+        marker_hits_by_contig = reader.get_hits_by_contig();
+        if (marker_hits_by_contig.empty()) throw std::runtime_error("archive has no marker calls");
+    } else if (config.seed_file.empty()) {
         std::string hmm_path = config.hmm_file.empty() ? find_amber_data("auxiliary/checkm_markers_only.hmm") : config.hmm_file;
         std::string hmmsearch = config.hmmsearch_path.empty() ? "hmmsearch" : config.hmmsearch_path;
         std::string fgs = config.fraggenescan_path.empty() ? "FragGeneScan" : config.fraggenescan_path;
@@ -1794,63 +1806,67 @@ int run_bin2(const Bin2Config& config) {
         }
         log.info("Timer: view 0 TSV dump " + std::to_string(secs_since(t_dump)) + " s");
 
-        // P0a: seed Torch before the encoder is constructed (Linear layers draw their initial weights here);
-        // --legacy-encoder-init restores the old order (seed set later in the AmberTrainer constructor only)
-        if (!config.legacy_encoder_init) torch::manual_seed(config.encoder_seed);
-        bin2::AmberEncoder amber_encoder(
-            D,                        // input: var(1) + cov(1) + TNF(136) = 138 (COMEBin order)
-            config.embedding_dim,     // output: 128
-            config.hidden_dim,        // hidden: 2048
-            config.n_layer,           // layers: 3
-            config.dropout,           // dropout: 0.2
-            true                      // use BatchNorm
-        );
+        bin2::AmberEncoder amber_encoder{nullptr};
+        if (!archive) {
+            // P0a: seed Torch before the encoder is constructed (Linear layers draw their initial weights here);
+            // --legacy-encoder-init restores the old order (seed set later in the AmberTrainer constructor only)
+            if (!config.legacy_encoder_init) torch::manual_seed(config.encoder_seed);
+            amber_encoder = bin2::AmberEncoder(
+                D,                        // input: var(1) + cov(1) + TNF(136) = 138 (COMEBin order)
+                config.embedding_dim,     // output: 128
+                config.hidden_dim,        // hidden: 2048
+                config.n_layer,           // layers: 3
+                config.dropout,           // dropout: 0.2
+                true                      // use BatchNorm
+            );
 
-        // Train with multi-view COMEBin trainer
-        bin2::AmberTrainer::Config trainer_config;
-        trainer_config.epochs = config.epochs;
-        trainer_config.batch_size = config.batch_size;
-        trainer_config.lr = config.learning_rate;
-        trainer_config.temperature = encoder_temperature;  // N50-dependent
-        trainer_config.hidden_sz = config.hidden_dim;
-        trainer_config.n_layer = config.n_layer;
-        trainer_config.out_dim = config.embedding_dim;
-        trainer_config.dropout = config.dropout;
-        trainer_config.n_views = n_views;
-        trainer_config.use_substring_aug = true;
-        trainer_config.earlystop = false;      // Disabled - early stopping at epoch 57 caused regression
-        trainer_config.use_scheduler = true;   // COMEBin default (cosine annealing)
-        trainer_config.warmup_epochs = 10;     // COMEBin default
-        // Damage-aware InfoNCE settings
-        trainer_config.use_damage_infonce = config.use_damage_infonce;
-        trainer_config.damage_lambda = config.damage_lambda;
-        trainer_config.damage_wmin = config.damage_wmin;
-        trainer_config.damage_push = config.damage_push;
-        // SCG hard negative mining settings
-        trainer_config.use_scg_infonce = config.use_scg_infonce;
-        trainer_config.scg_boost       = config.scg_boost;
-        trainer_config.use_scg_supcon  = config.use_scg_supcon;
-        // Encoder seed for reproducibility
-        trainer_config.seed = config.encoder_seed;
-        // Gradient clipping and EMA
-        trainer_config.grad_clip = config.grad_clip;
-        trainer_config.use_ema   = config.use_ema;
-        trainer_config.ema_decay = config.ema_decay;
+            // Train with multi-view COMEBin trainer
+            bin2::AmberTrainer::Config trainer_config;
+            trainer_config.epochs = config.epochs;
+            trainer_config.batch_size = config.batch_size;
+            trainer_config.lr = config.learning_rate;
+            trainer_config.temperature = encoder_temperature;  // N50-dependent
+            trainer_config.hidden_sz = config.hidden_dim;
+            trainer_config.n_layer = config.n_layer;
+            trainer_config.out_dim = config.embedding_dim;
+            trainer_config.dropout = config.dropout;
+            trainer_config.n_views = n_views;
+            trainer_config.use_substring_aug = true;
+            trainer_config.earlystop = false;      // Disabled - early stopping at epoch 57 caused regression
+            trainer_config.use_scheduler = true;   // COMEBin default (cosine annealing)
+            trainer_config.warmup_epochs = 10;     // COMEBin default
+            // Damage-aware InfoNCE settings
+            trainer_config.use_damage_infonce = config.use_damage_infonce;
+            trainer_config.damage_lambda = config.damage_lambda;
+            trainer_config.damage_wmin = config.damage_wmin;
+            trainer_config.damage_push = config.damage_push;
+            // SCG hard negative mining settings
+            trainer_config.use_scg_infonce = config.use_scg_infonce;
+            trainer_config.scg_boost       = config.scg_boost;
+            trainer_config.use_scg_supcon  = config.use_scg_supcon;
+            // Encoder seed for reproducibility
+            trainer_config.seed = config.encoder_seed;
+            // Gradient clipping and EMA
+            trainer_config.grad_clip = config.grad_clip;
+            trainer_config.use_ema   = config.use_ema;
+            trainer_config.ema_decay = config.ema_decay;
 
-        bin2::AmberTrainer trainer(trainer_config);
-        if (config.use_scg_supcon && !scg_lookup.empty()) {
-            log.info("Using SCG-SupCon training (co-genomic pairs as positives)" +
-                     std::string(config.use_damage_infonce && !damage_profiles.empty() ? " + damage weights" : ""));
-            trainer.train_multiview(amber_encoder, view_tensors, damage_profiles, scg_lookup);
-        } else if (config.use_damage_infonce && !damage_profiles.empty()) {
-            log.info("Using damage-aware InfoNCE training" +
-                     std::string(config.use_scg_infonce && !scg_lookup.empty() ? " + SCG hard negatives" : ""));
-            trainer.train_multiview(amber_encoder, view_tensors, damage_profiles, scg_lookup);
-        } else if (config.use_scg_infonce && !scg_lookup.empty()) {
-            log.info("Using SCG hard negative InfoNCE training");
-            trainer.train_multiview(amber_encoder, view_tensors, scg_lookup);
-        } else {
-            trainer.train_multiview(amber_encoder, view_tensors);
+            bin2::AmberTrainer trainer(trainer_config);
+            if (config.use_scg_supcon && !scg_lookup.empty()) {
+                log.info("Using SCG-SupCon training (co-genomic pairs as positives)" +
+                         std::string(config.use_damage_infonce && !damage_profiles.empty() ? " + damage weights" : ""));
+                trainer.train_multiview(amber_encoder, view_tensors, damage_profiles, scg_lookup);
+            } else if (config.use_damage_infonce && !damage_profiles.empty()) {
+                log.info("Using damage-aware InfoNCE training" +
+                         std::string(config.use_scg_infonce && !scg_lookup.empty() ? " + SCG hard negatives" : ""));
+                trainer.train_multiview(amber_encoder, view_tensors, damage_profiles, scg_lookup);
+            } else if (config.use_scg_infonce && !scg_lookup.empty()) {
+                log.info("Using SCG hard negative InfoNCE training");
+                trainer.train_multiview(amber_encoder, view_tensors, scg_lookup);
+            } else {
+                trainer.train_multiview(amber_encoder, view_tensors);
+            }
+
         }
 
         // COMEBin-style coverage normalization of full-contig values: (cov + 1e-5) / max(cov + 1e-5)
@@ -1902,77 +1918,82 @@ int run_bin2(const Bin2Config& config) {
             }
         }
         raw_features = encode_features;
-        embeddings = amber_encoder->encode(encode_features);
+    if (archive) {
+        embeddings = std::move(archive->embeddings[0]);
+        log.info("Graph archive: loaded final embeddings; encoder training skipped");
+    } else {
+            embeddings = amber_encoder->encode(encode_features);
 
-        // AMBER-specific: Concatenate aDNA features to embeddings AFTER encoding
-        // This preserves contrastive learning while adding aDNA signal for clustering
-        if (has_adna) {
-            log.info("Concatenating 20 aDNA features to 128-dim embeddings (total 148 dims for clustering)");
-            for (int i = 0; i < N; i++) {
-                const auto& dmg = damage_profiles[i];
-                // Append 20 aDNA features to embedding
-                // Damage profile (10 dims)
-                for (int j = 0; j < 5; j++) embeddings[i].push_back(dmg.ct_rate_5p[j]);
-                for (int j = 0; j < 5; j++) embeddings[i].push_back(dmg.ga_rate_3p[j]);
-                // Damage decay (2 dims)
-                embeddings[i].push_back(dmg.lambda_5p / 2.0f);
-                embeddings[i].push_back(dmg.lambda_3p / 2.0f);
-                // Fragment length (2 dims)
-                embeddings[i].push_back(dmg.frag_len_mean / 150.0f);
-                embeddings[i].push_back(dmg.frag_len_std / 50.0f);
-                // Damage-stratified coverage (2 dims)
-                embeddings[i].push_back(std::log1p(dmg.cov_damaged_reads) / 5.0f);
-                embeddings[i].push_back(std::log1p(dmg.cov_undamaged_reads) / 5.0f);
-                // Mismatch spectrum (4 dims)
-                embeddings[i].push_back(dmg.mm_5p_tc);
-                embeddings[i].push_back(dmg.mm_3p_ct);
-                embeddings[i].push_back(dmg.mm_5p_other);
-                embeddings[i].push_back(dmg.mm_3p_other);
+            // AMBER-specific: Concatenate aDNA features to embeddings AFTER encoding
+            // This preserves contrastive learning while adding aDNA signal for clustering
+            if (has_adna) {
+                log.info("Concatenating 20 aDNA features to 128-dim embeddings (total 148 dims for clustering)");
+                for (int i = 0; i < N; i++) {
+                    const auto& dmg = damage_profiles[i];
+                    // Append 20 aDNA features to embedding
+                    // Damage profile (10 dims)
+                    for (int j = 0; j < 5; j++) embeddings[i].push_back(dmg.ct_rate_5p[j]);
+                    for (int j = 0; j < 5; j++) embeddings[i].push_back(dmg.ga_rate_3p[j]);
+                    // Damage decay (2 dims)
+                    embeddings[i].push_back(dmg.lambda_5p / 2.0f);
+                    embeddings[i].push_back(dmg.lambda_3p / 2.0f);
+                    // Fragment length (2 dims)
+                    embeddings[i].push_back(dmg.frag_len_mean / 150.0f);
+                    embeddings[i].push_back(dmg.frag_len_std / 50.0f);
+                    // Damage-stratified coverage (2 dims)
+                    embeddings[i].push_back(std::log1p(dmg.cov_damaged_reads) / 5.0f);
+                    embeddings[i].push_back(std::log1p(dmg.cov_undamaged_reads) / 5.0f);
+                    // Mismatch spectrum (4 dims)
+                    embeddings[i].push_back(dmg.mm_5p_tc);
+                    embeddings[i].push_back(dmg.mm_3p_ct);
+                    embeddings[i].push_back(dmg.mm_5p_other);
+                    embeddings[i].push_back(dmg.mm_3p_other);
+                }
+            }
+            if (!sample_feats.empty()) {
+                log.info("Concatenating " + std::to_string(sample_feats[0].size()) + " per-sample damage features");
+                for (int i = 0; i < N; i++)
+                    embeddings[i].insert(embeddings[i].end(), sample_feats[i].begin(), sample_feats[i].end());
+            }
+
+            // Append 9 multi-scale CGR features (scale-transition entropy/occupancy/lacunarity)
+            // Captures sequence complexity at multiple scales, orthogonal to damage features
+            {
+                int total_dims = (int)embeddings[0].size() + bin2::MultiScaleCGRFeatures::num_features();
+                log.info("Concatenating 9 CGR features to embeddings (total " +
+                         std::to_string(total_dims) + " dims for clustering)");
+                std::vector<bin2::MultiScaleCGRFeatures> cgr_features(N);
+                #pragma omp parallel for num_threads(config.threads) schedule(dynamic)
+                for (int i = 0; i < N; i++) {
+                    cgr_features[i] = bin2::MultiScaleCGRExtractor::extract(sequences[i], 500);
+                }
+                for (int i = 0; i < N; i++) {
+                    float w = bin2::MultiScaleCGRExtractor::length_weight(sequences[i].size());
+                    for (float f : cgr_features[i].to_vector())
+                        embeddings[i].push_back(f * w);
+                }
+            }
+
+        auto train_end = std::chrono::steady_clock::now();
+        auto train_s = std::chrono::duration_cast<std::chrono::seconds>(train_end - train_start).count();
+        log.info("Training completed in " + std::to_string(train_s) + " s");
+        log.info("Encoded " + std::to_string(embeddings.size()) + " contigs to " +
+                 std::to_string(config.embedding_dim) + " dimensions");
+
+        // L2 normalize embeddings (AMBER default)
+        if (config.l2_normalize) {
+            log.info("L2 normalizing embeddings");
+            for (auto& emb : embeddings) {
+                float norm = 0.0f;
+                for (float v : emb) norm += v * v;
+                norm = std::sqrt(norm);
+                if (norm > 1e-10f) {
+                    for (float& v : emb) v /= norm;
+                }
             }
         }
-        if (!sample_feats.empty()) {
-            log.info("Concatenating " + std::to_string(sample_feats[0].size()) + " per-sample damage features");
-            for (int i = 0; i < N; i++)
-                embeddings[i].insert(embeddings[i].end(), sample_feats[i].begin(), sample_feats[i].end());
-        }
-
-        // Append 9 multi-scale CGR features (scale-transition entropy/occupancy/lacunarity)
-        // Captures sequence complexity at multiple scales, orthogonal to damage features
-        {
-            int total_dims = (int)embeddings[0].size() + bin2::MultiScaleCGRFeatures::num_features();
-            log.info("Concatenating 9 CGR features to embeddings (total " +
-                     std::to_string(total_dims) + " dims for clustering)");
-            std::vector<bin2::MultiScaleCGRFeatures> cgr_features(N);
-            #pragma omp parallel for num_threads(config.threads) schedule(dynamic)
-            for (int i = 0; i < N; i++) {
-                cgr_features[i] = bin2::MultiScaleCGRExtractor::extract(sequences[i], 500);
-            }
-            for (int i = 0; i < N; i++) {
-                float w = bin2::MultiScaleCGRExtractor::length_weight(sequences[i].size());
-                for (float f : cgr_features[i].to_vector())
-                    embeddings[i].push_back(f * w);
-            }
-        }
-
-    auto train_end = std::chrono::steady_clock::now();
-    auto train_s = std::chrono::duration_cast<std::chrono::seconds>(train_end - train_start).count();
-    log.info("Training completed in " + std::to_string(train_s) + " s");
-    log.info("Encoded " + std::to_string(embeddings.size()) + " contigs to " +
-             std::to_string(config.embedding_dim) + " dimensions");
-
-    // L2 normalize embeddings (AMBER default)
-    if (config.l2_normalize) {
-        log.info("L2 normalizing embeddings");
-        for (auto& emb : embeddings) {
-            float norm = 0.0f;
-            for (float v : emb) norm += v * v;
-            norm = std::sqrt(norm);
-            if (norm > 1e-10f) {
-                for (float& v : emb) v /= norm;
-            }
-        }
+        append_logcov(embeddings);
     }
-    append_logcov(embeddings);
 
     // Load or auto-generate seed markers (marker_hits_by_contig pre-populated by early scan above)
     std::unordered_set<std::string> seed_set;
@@ -2139,6 +2160,8 @@ int run_bin2(const Bin2Config& config) {
         leiden_config.initial_membership = initial_membership;
         leiden_config.use_fixed_membership = true;
         leiden_config.is_membership_fixed = is_membership_fixed;
+        if (archive && archive->initial != initial_membership)
+            throw std::runtime_error("archive initialization differs from recomputed marker-based membership");
         dump_labels("s0_init", contigs, initial_membership);
     }
 
@@ -2367,11 +2390,15 @@ int run_bin2(const Bin2Config& config) {
         };
 
         // Phase 1: Train all encoders sequentially (GPU bound), collect embeddings
-        log.info("Phase 1: Training " + std::to_string(R) + " encoders (sequential, GPU)");
+        if (!archive) log.info("Phase 1: Training " + std::to_string(R) + " encoders (sequential, GPU)");
         std::vector<std::vector<std::vector<float>>> all_embeddings(R);
         all_embeddings[0] = embeddings;  // Run 0 already trained
 
         for (int run = 1; run < R; ++run) {
+            if (archive) {
+                all_embeddings[run] = std::move(archive->embeddings[run]);
+                continue;
+            }
             const int run_seed = spread_seed(config.encoder_seed, run);
             log.info("  Encoder " + std::to_string(run + 1) + "/" + std::to_string(R) +
                      " (seed=" + std::to_string(run_seed) + ")");
@@ -2434,9 +2461,10 @@ int run_bin2(const Bin2Config& config) {
         for (int run = 0; run < R; ++run) {
             const std::string run_label = "Leiden run " + std::to_string(run + 1) + "/" + std::to_string(R);
             std::vector<uint8_t> mm_flags;
-            auto edges = build_knn_and_edges(all_embeddings[run], &mm_flags, &raw_edges[run], run_label);
+            auto edges = archive ? std::move(archive->edges[run])
+                                 : build_knn_and_edges(all_embeddings[run], &mm_flags, &raw_edges[run], run_label);
             dump_run_graph(run, all_embeddings[run], edges);
-            if (config.edge_mismatch_penalty) dump_run_flags(run, mm_flags);
+            if (!archive && config.edge_mismatch_penalty) dump_run_flags(run, mm_flags);
             all_partitions[run] = run_leiden_on_edges(edges, all_embeddings[run], run_label, restart_workers);
         }
         log.info("Timer: Phase 2 " + std::to_string(secs_since(t_phase2)) + " s");

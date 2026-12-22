@@ -238,9 +238,11 @@ set(AMBER_CORE_SOURCES
 )
 
 if(AMBER_USE_TORCH)
+    find_package(OpenSSL REQUIRED COMPONENTS Crypto)
     # Full bin implementation (neural network training, GPU or CPU LibTorch)
     list(APPEND AMBER_CORE_SOURCES
         src/bin2.cpp
+        src/bin2/io/graph_archive.cpp
         src/cli/cmd_bin.cpp
     )
 else()
@@ -273,7 +275,7 @@ if(AMBER_USE_LIBLEIDENALG)
 endif()
 
 if(AMBER_USE_TORCH)
-    target_link_libraries(amber ${TORCH_LIBRARIES})
+    target_link_libraries(amber ${TORCH_LIBRARIES} OpenSSL::Crypto)
     if(TORCH_CUDA_LIBRARIES)
         target_link_libraries(amber ${TORCH_CUDA_LIBRARIES})
     endif()

@@ -3,6 +3,7 @@
 
 #include "cli_common.h"
 #include "../bin2_config.h"
+#include "../bin2/io/graph_archive.h"
 #include <iostream>
 #include <string>
 #include <cstring>
@@ -13,7 +14,7 @@
 
 namespace amber {
 
-extern int run_bin2(const Bin2Config& config);
+extern int run_bin2(const Bin2Config& config, GraphArchive* archive = nullptr);
 
 static std::string default_sample_label(const std::string& path) {
     std::string stem = std::filesystem::path(path).filename().string();
@@ -24,6 +25,23 @@ static std::string default_sample_label(const std::string& path) {
 int cmd_bin(int argc, char** argv) {
     Bin2Config config;
 
+    if (argc > 2 && std::string(argv[2]) == "--graph-archive") {
+        if (argc != 6 || std::string(argv[4]) != "--output") {
+            std::cerr << "Usage: amber bin --graph-archive MANIFEST --output NEW_DIRECTORY\n";
+            return 1;
+        }
+        try {
+            GraphArchive archive(argv[3]);
+            const std::filesystem::path destination(argv[5]);
+            if (destination.has_parent_path()) std::filesystem::create_directories(destination.parent_path());
+            if (!std::filesystem::create_directory(destination))
+                throw std::runtime_error("replay output must be a new directory");
+            return run_bin2(archive.configuration(argv[5]), &archive);
+        } catch (const std::exception& e) {
+            std::cerr << "Error: " << e.what() << "\n";
+            return 1;
+        }
+    }
     // Parse arguments
     try {
     for (int i = 2; i < argc; i++) {
@@ -75,6 +93,7 @@ int cmd_bin(int argc, char** argv) {
                       << "  --threads N            Number of threads (default: 16)\n"
                       << "  --cpu                  Force CPU mode (auto-detects GPU by default)\n"
                       << "  -v, --verbose          Verbose output\n\n"
+                      << "Graph archive replay: amber bin --graph-archive MANIFEST --output NEW_DIRECTORY\n\n"
                       << "Clustering-only Mode:\n"
                       << "  --embeddings FILE      Load pre-computed embeddings TSV (skip training)\n"
                       << "                         Format: contig_name\\tdim0\\tdim1\\t...\\tdimN\n\n"

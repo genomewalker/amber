@@ -71,6 +71,16 @@ std::vector<std::string> SeedGenerator::generate(const std::string& contigs_path
     std::cerr << "[seeds] Parsing HMMER results...\n";
     // Load NAME->accession map from HMM file so downstream colocation scoring
     // (bacteria.ms uses PF/TIGRFAM accessions) matches hit names correctly.
+    auto hits = load_marker_hits(domtblout_path);
+
+    // Step 4: Select seeds
+    auto seeds = select_seeds(hits, output_path);
+    std::cerr << "[seeds] Selected " << seeds.size() << " seed contigs\n";
+
+    return seeds;
+}
+
+std::vector<HMMHit> SeedGenerator::load_marker_hits(const std::string& domtblout_path) {
     load_hmm_accessions(hmm_path_);
     auto hits = parse_domtblout(domtblout_path);
     total_hits_ = hits.size();
@@ -85,11 +95,7 @@ std::vector<std::string> SeedGenerator::generate(const std::string& contigs_path
         hits_by_contig_[hit.contig].push_back(acc);
     }
 
-    // Step 4: Select seeds
-    auto seeds = select_seeds(hits, output_path);
-    std::cerr << "[seeds] Selected " << seeds.size() << " seed contigs\n";
-
-    return seeds;
+    return hits;
 }
 
 std::unordered_map<std::string, std::vector<std::string>>
