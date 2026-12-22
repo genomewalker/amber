@@ -1,6 +1,5 @@
 // AMBER bin2 - Damage-Aware InfoNCE Loss
 // Confidence-gated negative weighting based on damage compatibility
-// Based on OpenCode collaboration (Feb 2026)
 #pragma once
 
 #include <vector>

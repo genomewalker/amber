@@ -18,7 +18,7 @@ namespace amber::bin2 {
 // COMEBin's EmbeddingNet architecture (EXACT match to mlp.py)
 // https://github.com/ziyewang/COMEBin/blob/main/COMEBin/models/mlp.py
 //
-// Key differences from wrong implementation:
+// Notes on the port:
 // 1. LeakyReLU (not ReLU) - train_CLmodel.py line 65: actn = nn.LeakyReLU()
 // 2. n_layer-1 hidden blocks (not n_layer) - mlp.py line 12: self.n_embs = len(emb_szs) - 1
 // 3. NO L2 normalization at output - normalization happens inside loss function

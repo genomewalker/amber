@@ -252,7 +252,7 @@ QualityDelta compute_quality_delta(
             }
         }
 
-        // Exact finite-difference formula (GPT-5.3-codex validated):
+        // Exact finite-difference formula:
         // Δcomp = w * ([n_new + k > 0] - [n_new > 0] + [n_old - k > 0] - [n_old > 0])
         // Δcont = w * (max(n_new + k - 1, 0) - max(n_new - 1, 0)
         //            + max(n_old - k - 1, 0) - max(n_old - 1, 0))

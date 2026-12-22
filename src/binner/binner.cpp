@@ -2768,7 +2768,7 @@ public:
             return sum / 16.0;
         };
 
-        // Thresholds for Karlin distance (from literature and OpenCode recommendation)
+        // Thresholds for Karlin distance 
         const double KARLIN_HARD_VETO = 0.08;   // Different species - hard veto
         const double KARLIN_SOFT_PENALTY = 0.05; // Borderline - discourage merge
 

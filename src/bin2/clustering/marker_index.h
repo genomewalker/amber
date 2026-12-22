@@ -1,6 +1,5 @@
 // AMBER - marker_index.h
 // Fast marker lookup for quality-weighted Leiden clustering
-// Design: Opus 4.6 (architecture) + GPT-5.3-codex (math)
 
 #pragma once
 
@@ -88,7 +87,7 @@ private:
 };
 
 // Quality delta calculator for Leiden moves
-// Implements the finite-difference formula validated by GPT-5.3-codex:
+// Implements the finite-difference formula:
 //   Δcomp = w_m * ([n_new + k > 0] - [n_new > 0] + [n_old - k > 0] - [n_old > 0])
 //   Δcont = w_m * (max(n_new + k - 1, 0) - max(n_new - 1, 0)
 //                + max(n_old - k - 1, 0) - max(n_old - 1, 0))

@@ -1,6 +1,5 @@
 // AMBER - quality_leiden_backend.h
 // Quality-weighted Leiden clustering that optimizes modularity + marker quality
-// Design: Opus 4.6 (architecture) + GPT-5.3-codex (math)
 
 #pragma once
 

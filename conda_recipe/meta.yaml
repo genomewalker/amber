@@ -1,4 +1,4 @@
-{%- set version = "1.0.0" -%}
+{%- set version = "1.1.0" -%}
 
 package:
   name: amber-adna
@@ -47,8 +47,8 @@ about:
   license_file: LICENSE
   summary: AMBER - Ancient Metagenomic BinnER
   description: |
-    AMBER bins metagenomic contigs from ancient DNA samples using
-    damage-aware contrastive learning and quality-guided Leiden clustering.
+    AMBER bins metagenomic contigs from ancient DNA samples using sequence
+    composition, coverage and terminal damage, and calls consensus sequences.
   doc_url: https://github.com/genomewalker/amber
   dev_url: https://github.com/genomewalker/amber
 
