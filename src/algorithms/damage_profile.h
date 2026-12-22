@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -101,6 +102,7 @@ inline const char* classification_to_string(DamageClassification c) {
 
 // Bayesian damage model result for a single contig or globally
 struct DamageModelResult {
+  std::array<double,6> oxidation_rates{};
   bool genotype_exact_rank_rates = false;
   std::vector<PositionDamageStats> reverse_5p, reverse_3p;
   double genotype_background_5p = 0, genotype_background_3p = 0;

@@ -10,10 +10,11 @@ namespace amber::genotypes {
 inline DamageAnalysis extract_calibration(const std::string& bam,
     const Crossfit& seed, const Policy& policy, DamageComputeConfig config,
     const std::unordered_set<std::string>& contigs,
-    const std::filesystem::path& out,bool parallel=true) {
+    const std::filesystem::path& out,bool parallel=true, std::map<std::string,OxidationCounts>* oxidation=nullptr) {
   std::map<std::string,std::unordered_set<int>> excluded;
   std::string current;
   std::map<int,Evidence> sites;
+  std::map<int,OxidationCounts> ox_sites;
   std::ofstream audit(out/"genotype_excluded_sites.tsv");
   audit.exceptions(std::ios::badbit|std::ios::failbit);
   audit << "contig\tpos\traw\tseed_call\treason\n";
@@ -26,6 +27,12 @@ inline DamageAnalysis extract_calibration(const std::string& bam,
     for(size_t i=0;i<ordered.size();++i) {
       if(errors[i])std::rethrow_exception(errors[i]);
       const auto pos=ordered[i].first;const auto& e=*ordered[i].second;const auto& call=calls[i];
+      if (oxidation && call.base==e.reference && call.base!='N' && !call.full.mixed &&
+          call.full.depth>=10 && call.full.posterior[std::string("ACGT").find(call.base)]>=.999) {
+        auto it=ox_sites.find(pos);
+        if(it!=ox_sites.end())
+          for(size_t j=0;j<6;++j) (*oxidation)[current][j].add(it->second[j]);
+      }
       const bool changed=std::string("ACGT").find(call.full.base)!=std::string::npos && call.full.base!=e.reference;
       if(call.full.mixed || changed) {
         excluded[current].insert(pos);
@@ -36,6 +43,7 @@ inline DamageAnalysis extract_calibration(const std::string& bam,
       }
     }
     sites.clear();
+    ox_sites.clear();
   };
   config.max_position=25;config.pair_ends=true;config.genotype_extraction=true;
   config.observe_site=[&](const std::string& name,int pos,char raw,char seen,
@@ -46,6 +54,13 @@ inline DamageAnalysis extract_calibration(const std::string& bam,
     auto& e=sites[pos];e.enabled=true;e.reference=raw;
     DamageReadObs o{seen,static_cast<uint8_t>(q),d5,d3,0,reverse};
     const auto& model=seed.models.at(seed.assignments.at(name));
+    if (oxidation && q>=30 && pos%16==0) {
+      auto orient=[reverse](char b){if(!reverse)return b;return b=='C'?'G':b=='G'?'C':b=='A'?'T':b=='T'?'A':'N';};
+      const char truth=orient(raw);
+      const int cell=oxidation_cell(truth,d5,d3);
+      if(cell>=0) ox_sites[pos][cell].observe(orient(seen)==(truth=='C'?'A':'T'),
+          phred_to_error_prob(o.baseq),genotype_damage_rate(model,truth=='C',truth=='C'?d5:d3));
+    }
     e.observations.push_back({quantize(genotype_emission_probabilities(o,model)),1,int(index),interior});
   };
   DamageAnalysis ignored, result;std::string error;

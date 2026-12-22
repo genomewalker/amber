@@ -539,6 +539,7 @@ workflow(const std::vector<std::string> &args,
       return args[i];
     };
     if(a=="--interior-veto") {auto v=value();if(v!="off"&&v!="ta"&&v!="raw-ctga")throw std::runtime_error("invalid interior veto scope");sample_options.interior_veto=v;forward.insert(forward.end(),{a,v});}
+    else if(a=="--genotype-oxidation") forward.push_back(a);
     else if(a=="--damage-genotype") {sample_options.genotype=true;sample_options.mixed=true;forward.push_back(a);}
     else if(a=="--genotype-posterior") {auto v=value();sample_options.genotype_posterior=probability(v);forward.insert(forward.end(),{a,v});}
     else if (a == "--split-halves")

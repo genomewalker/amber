@@ -3,6 +3,7 @@
 #include <vector>
 #include <array>
 #include "damage_profile.h"
+#include "oxidation_rate.h"
 #include <cmath>
 #include <algorithm>
 #include <cstdint>
@@ -118,6 +119,13 @@ inline std::array<double,4> genotype_emission_probabilities(
         const char product=truth=='C'?'T':truth=='G'?'A':truth;
         const auto sequencing=[&](char b){return seen==b?1-error:error/3.0;};
         result[g]=(1-damage)*sequencing(truth)+damage*sequencing(product);
+        const int cell = oxidation_cell(truth, obs.dist_from_5p, obs.dist_from_3p);
+        if (cell >= 0 && model.oxidation_rates[cell] > 0) {
+            const char oxidized = truth == 'C' ? 'A' : 'T';
+            const double ox = model.oxidation_rates[cell];
+            result[g] = damage * sequencing(product) + (1-damage) *
+                ((1-ox)*sequencing(truth) + ox*sequencing(oxidized));
+        }
     }
     return result;
 }

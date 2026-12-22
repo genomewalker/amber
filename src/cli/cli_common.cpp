@@ -198,6 +198,7 @@ CLICommand make_deconvolve_command() {
         {"--library-id", "ID", "Library id for single-BAM assignment mode"},
         {"--sample-id", "ID", "Sample group for single-BAM assignment mode"},
         {"--min-zp", "P", "Step A primary fragem posterior threshold [0,1]; 0 still requires valid tags"},
+        {"--genotype-oxidation", "", "Fit library-specific G>T and C>A rates on held-out-contig training folds"},
         {"--interior-veto", "SCOPE", "Interior rescue scope: raw-ctga, ta, off (default)"},
         {"--zp-ladder", "LIST", "Step A ZP thresholds, e.g. 0,0.5,0.9,0.95; fixed MAPQ, library-scoped summaries"},
         {"--damage-positions", "N", "Positions from read ends for damage analysis", "15"},

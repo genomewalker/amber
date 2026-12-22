@@ -84,6 +84,7 @@ struct DeconvolveConfig {
     bool consensus_channel_all = false;
     bool no_harmonize = false;
     bool damage_genotype = false;
+    bool oxidation = false;
     int genotype_folds = 10;
     double genotype_posterior = .99;
     std::string interior_veto="off";
@@ -253,6 +254,8 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             std::cerr<<"Error: posterior-only C1 calling is not implemented; use the declared strict-majority policy\n";return 1;
         } else if (arg == "--no-harmonize") {
             config.no_harmonize=true;
+        } else if (arg == "--genotype-oxidation") {
+            config.oxidation=true;
         } else if (arg == "--interior-veto" && i+1<argc) {
             config.interior_veto=argv[++i];
             if(config.interior_veto!="off"&&config.interior_veto!="ta"&&config.interior_veto!="raw-ctga")throw std::runtime_error("invalid interior veto scope");
@@ -413,12 +416,14 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
     }
 
     damage_phase.stop();
+    if(config.oxidation && !config.damage_genotype)throw std::runtime_error("--genotype-oxidation requires --damage-genotype");
     genotypes::Crossfit genotype_fit;
     std::string genotype_rate_policy_sha;
     if(config.damage_genotype) {
         std::set<std::string> names;for(const auto& c:contigs)names.insert(c.id);
         if(profile_request->genotype_fit) {
             genotype_fit=*profile_request->genotype_fit;
+            if(config.oxidation) std::filesystem::copy_file(profile_request->genotype_artifacts/"genotype_oxidation.tsv",std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv",std::filesystem::copy_options::overwrite_existing);
             for(const auto* name:{"genotype_folds.tsv","genotype_training_counts.tsv","genotype_models.tsv","genotype_rank_rates.tsv","genotype_excluded_sites.tsv"})
                 std::filesystem::copy_file(profile_request->genotype_artifacts/name,std::filesystem::path(config.output_dir)/name,std::filesystem::copy_options::overwrite_existing);
         } else {
@@ -428,9 +433,25 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             const auto seed=genotypes::crossfit(analysis,names,config.genotype_folds,config.fix_damage_fit,seed_dir);
             seed_phase.stop();
             const genotypes::Policy policy{config.consensus_min_depth,config.genotype_posterior,profile_request->genotype_mixed,profile_request->genotype_mixed_depth,profile_request->genotype_minor,config.interior_veto};
-            auto calibration=genotypes::extract_calibration(config.bam_file,seed,policy,dc_config,contig_filter,config.output_dir,!profile_request->serial_calibration);
+            std::map<std::string,OxidationCounts> oxidation;
+            auto calibration=genotypes::extract_calibration(config.bam_file,seed,policy,dc_config,contig_filter,config.output_dir,!profile_request->serial_calibration,config.oxidation?&oxidation:nullptr);
             timing::Phase fold_phase("fold_fit");
             genotype_fit=genotypes::crossfit(calibration,names,config.genotype_folds,config.fix_damage_fit,config.output_dir);
+            if(config.oxidation) {
+                std::ofstream out(std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv");
+                out.exceptions(std::ios::badbit|std::ios::failbit);
+                out<<"fold\tcell\topportunities\tmismatches\texpected_errors\tsensitivity\trate\n"<<std::setprecision(17);
+                for(auto& [fold,model]:genotype_fit.models) {
+                    OxidationCounts train{};
+                    for(const auto& [name,cells]:oxidation)
+                        if(genotype_fit.assignments.at(name)!=fold)
+                            for(size_t j=0;j<6;++j) train[j].add(cells[j]);
+                    for(size_t j=0;j<6;++j) {
+                        auto& c=train[j];model.oxidation_rates[j]=c.rate();
+                        out<<fold<<'\t'<<j<<'\t'<<c.opportunities<<'\t'<<c.mismatches<<'\t'<<c.expected_errors<<'\t'<<c.sensitivity<<'\t'<<c.rate()<<'\n';
+                    }
+                }
+            }
             profile_request->genotype_fit=std::make_shared<genotypes::Crossfit>(genotype_fit);
             profile_request->genotype_artifacts=std::filesystem::absolute(config.output_dir);
         }
@@ -451,6 +472,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
           << "\nmin_posterior\t" << config.genotype_posterior << "\ninterior_veto\t" << config.interior_veto
           << "\nmixed\t" << profile_request->genotype_mixed << "\nmixed_depth\t" << profile_request->genotype_mixed_depth
           << "\nminor\t" << profile_request->genotype_minor << '\n';
+        if(config.oxidation)rate_policy<<"oxidation_ct_competing_v1\t"<<sha256_file((std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv").string())<<'\n';
         genotype_rate_policy_sha=sha256_text(rate_policy.str());
         std::filesystem::create_directories(std::filesystem::path(config.output_dir)/"genotype_spool");
         std::ofstream provenance(std::filesystem::path(config.output_dir)/"genotype_provenance.tsv");provenance.exceptions(std::ios::badbit|std::ios::failbit);
@@ -1060,7 +1082,7 @@ int run_deconvolver(int argc, char **argv) {
                                          "--bam",
                                          "--bam-list",
                                          "--consensus-channel",
-                                         "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
+                                         "--genotype-oxidation", "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
                                          "--consensus-mask-ends",
                                          "--consensus-min-depth",
                                          "--consensus-min-post",
