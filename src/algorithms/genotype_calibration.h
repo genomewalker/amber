@@ -79,4 +79,44 @@ inline DamageAnalysis extract_calibration(const std::string& bam,
     throw std::runtime_error("genotype rank25 extraction: "+error);
   return result;
 }
+// The scored endpoint family supplies no votes for its own reference. The
+// resulting counts are independent of any subsequent consensus mask.
+inline DamageAnalysis interior_calibration(
+    const std::string& bam, const Crossfit& seed, DamageComputeConfig config,
+    const std::unordered_set<std::string>& contigs, const std::filesystem::path& out,
+    std::map<std::string,OxidationCounts>* oxidation) {
+  config.max_position=25;
+  config.pair_ends=config.genotype_extraction=config.independent_calibration=true;
+  if(oxidation) {
+    config.observe_site=[&](const std::string& name,int pos,char truth,char seen,
+                            int q,int five,int three,bool reverse,bool) {
+      if(q<30 || pos%16) return;
+      auto orient=[](char b){return b=='C'?'G':b=='G'?'C':b=='T'?'A':'T';};
+      if(reverse){truth=orient(truth);seen=orient(seen);}
+      int cell=oxidation_cell(truth,five,three);
+      if(cell<0) return;
+      const auto& model=seed.models.at(seed.assignments.at(name));
+      (*oxidation)[name][cell].observe(seen==(truth=='C'?'A':'T'),
+          phred_to_error_prob(q),genotype_damage_rate(model,truth=='C',truth=='C'?five:three));
+    };
+  }
+  DamageAnalysis result;std::string error;
+  if(!compute_damage_analysis(bam,result,error,config,&contigs))
+    throw std::runtime_error("independent calibration: "+error);
+  std::ofstream counts(out/"interior_damage.tsv");
+  counts.exceptions(std::ios::badbit|std::ios::failbit);
+  counts<<"end\trank\tmismatches\topportunities\n";
+  for(bool five:{true,false}) {
+    const auto& stats=five?result.global_model.stats_5p:result.global_model.stats_3p;
+    for(const auto& row:stats)
+      counts<<(five?"5p":"3p")<<'\t'<<row.position<<'\t'<<row.n_mismatches<<'\t'<<row.n_opportunities<<'\n';
+  }
+  counts.close();
+  // No global site blacklist under observation-specific leave-one-family-out.
+  std::ofstream audit(out/"genotype_excluded_sites.tsv");
+  audit.exceptions(std::ios::badbit|std::ios::failbit);
+  audit<<"contig\tpos\traw\tseed_call\treason\n";
+  audit.close();
+  return result;
+}
 } // namespace amber::genotypes

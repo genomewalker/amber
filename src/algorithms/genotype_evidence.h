@@ -45,6 +45,10 @@ inline Site call_site(const Evidence &e, const Policy &policy) {
       policy.interior_veto == "raw-ctga" &&
       ((e.reference == 'C' && result.full.base == 'T') ||
        (e.reference == 'G' && result.full.base == 'A'));
+  if(targeted && result.reason=="interior_rescue_conflict"){
+    result.interior_decision=result.reason;
+    return result;
+  }
   if(targeted)result.interior_decision="rescued";
   if (targeted && (result.interior.base != result.full.base ||
       result.interior.depth < 3 ||

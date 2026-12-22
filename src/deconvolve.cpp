@@ -84,7 +84,7 @@ struct DeconvolveConfig {
     bool consensus_channel_all = false;
     bool no_harmonize = false;
     bool damage_genotype = false;
-    bool joint_genotype = false;
+    bool joint_genotype = false, independent_damage = false;
     bool oxidation = false;
     int genotype_folds = 10;
     double genotype_posterior = .99;
@@ -255,6 +255,8 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             std::cerr<<"Error: posterior-only C1 calling is not implemented; use the declared strict-majority policy\n";return 1;
         } else if (arg == "--no-harmonize") {
             config.no_harmonize=true;
+        } else if (arg == "--independent-damage") {
+            config.independent_damage=true;
         } else if (arg == "--joint-genotype") {
             config.joint_genotype=true;
         } else if (arg == "--genotype-oxidation") {
@@ -324,6 +326,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         sam_close(sf);
     }
 
+    if(config.independent_damage&&!config.damage_genotype)throw std::runtime_error("--independent-damage requires --damage-genotype");
     if(config.joint_genotype&&!config.damage_genotype)throw std::runtime_error("--joint-genotype requires --damage-genotype");
     if(config.interior_veto!="off"&&!config.damage_genotype)throw std::runtime_error("interior veto requires --damage-genotype");
     if(!config.damage_genotype)for(int i=1;i<argc;++i)if(std::string(argv[i])=="--genotype-folds"||std::string(argv[i])=="--genotype-posterior")throw std::runtime_error("genotype options require --damage-genotype");
@@ -427,6 +430,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
         std::set<std::string> names;for(const auto& c:contigs)names.insert(c.id);
         if(profile_request->genotype_fit) {
             genotype_fit=*profile_request->genotype_fit;
+            if(config.independent_damage) std::filesystem::copy_file(profile_request->genotype_artifacts/"interior_damage.tsv",std::filesystem::path(config.output_dir)/"interior_damage.tsv",std::filesystem::copy_options::overwrite_existing);
             if(config.oxidation) std::filesystem::copy_file(profile_request->genotype_artifacts/"genotype_oxidation.tsv",std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv",std::filesystem::copy_options::overwrite_existing);
             for(const auto* name:{"genotype_folds.tsv","genotype_training_counts.tsv","genotype_models.tsv","genotype_rank_rates.tsv","genotype_excluded_sites.tsv"})
                 std::filesystem::copy_file(profile_request->genotype_artifacts/name,std::filesystem::path(config.output_dir)/name,std::filesystem::copy_options::overwrite_existing);
@@ -438,7 +442,9 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
             seed_phase.stop();
             const genotypes::Policy policy{config.consensus_min_depth,config.genotype_posterior,profile_request->genotype_mixed,profile_request->genotype_mixed_depth,profile_request->genotype_minor,config.interior_veto};
             std::map<std::string,OxidationCounts> oxidation;
-            auto calibration=genotypes::extract_calibration(config.bam_file,seed,policy,dc_config,contig_filter,config.output_dir,!profile_request->serial_calibration,config.oxidation?&oxidation:nullptr);
+            auto calibration=config.independent_damage
+              ? genotypes::interior_calibration(config.bam_file,seed,dc_config,contig_filter,config.output_dir,config.oxidation?&oxidation:nullptr)
+              : genotypes::extract_calibration(config.bam_file,seed,policy,dc_config,contig_filter,config.output_dir,!profile_request->serial_calibration,config.oxidation?&oxidation:nullptr);
             timing::Phase fold_phase("fold_fit");
             genotype_fit=genotypes::crossfit(calibration,names,config.genotype_folds,config.fix_damage_fit,config.output_dir);
             if(config.oxidation) {
@@ -468,7 +474,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
           << "\nmin_length\t" << config.min_length << "\npair_ends\t" << config.pair_ends
           << "\nbackground_fallback_scope\twhole_end_curve_if_background_n_lt_1000"
           << "\nmin_exact_n\t" << genotype_exact_rank_min_n
-          << "\nexclusion_policy\tfrozen_seed_ACGT_changed_or_G5_mixed_keep_N_v2"
+          << "\nexclusion_policy\t" << (config.independent_damage?"other_endpoint_families_q30_gt15_min3_80_v1":"frozen_seed_ACGT_changed_or_G5_mixed_keep_N_v2")
           << "\nexcluded_sites_sha256\t" << sha256_file((std::filesystem::path(config.output_dir)/"genotype_excluded_sites.tsv").string())
           << "\nrank_rates_sha256\t" << rate_sha
           << "\nmodels_sha256\t" << sha256_file((std::filesystem::path(config.output_dir)/"genotype_models.tsv").string())
@@ -476,6 +482,7 @@ static int run_deconvolver_legacy(int argc, char** argv,const profiles::Request*
           << "\nmin_posterior\t" << config.genotype_posterior << "\ninterior_veto\t" << config.interior_veto
           << "\nmixed\t" << profile_request->genotype_mixed << "\nmixed_depth\t" << profile_request->genotype_mixed_depth
           << "\nminor\t" << profile_request->genotype_minor << '\n';
+        if(config.independent_damage)rate_policy<<"interior_counts_sha256\t"<<sha256_file((std::filesystem::path(config.output_dir)/"interior_damage.tsv").string())<<'\n';
         if(config.oxidation)rate_policy<<"oxidation_ct_competing_v1\t"<<sha256_file((std::filesystem::path(config.output_dir)/"genotype_oxidation.tsv").string())<<'\n';
         if (config.joint_genotype)
             rate_policy << "placement_emission\tzp_uniform_background_v1\n"
@@ -1091,7 +1098,7 @@ int run_deconvolver(int argc, char **argv) {
                                          "--bam",
                                          "--bam-list",
                                          "--consensus-channel",
-                                         "--joint-genotype", "--genotype-oxidation", "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
+                                         "--joint-genotype", "--independent-damage", "--terminal-recovery", "--genotype-oxidation", "--damage-genotype", "--genotype-folds", "--genotype-posterior", "--interior-veto",
                                          "--consensus-mask-ends",
                                          "--consensus-min-depth",
                                          "--consensus-min-post",

@@ -3,6 +3,7 @@
 #include "damage_profile.h"
 #include "molecule_routes.h"
 #include "interior_support.h"
+#include "interior_calibration.h"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -1241,7 +1242,8 @@ static std::string detect_library_type_from_rates(const std::vector<uint64_t> &n
 // each observed aligned reference base contributes once, never a sequenced gap.
 static void process_molecule_damage(bam1_t* b,const MoleculePlacement& route,const bam1_t* owner,
     DamageAccumulator& acc,const DamageComputeConfig& config,std::vector<int>& ref_to_query,
-    std::vector<char>& reference,const std::string& name) {
+    std::vector<char>& reference,const std::string& name,
+    std::unordered_map<int,InteriorVotes>* anchors=nullptr,bool collect=false) {
   auto* tag=bam_aux_get(b,"MD");const char* md=tag?bam_aux2Z(tag):nullptr;
   if(!md)return;
   const int n=b->core.l_qseq,span=bam_endpos(b)-b->core.pos;
@@ -1274,6 +1276,21 @@ static void process_molecule_damage(bam1_t* b,const MoleculePlacement& route,con
     int rp=b->core.pos+refpos;
     if(owner&&usable_reference_observation(owner,rp,config.min_baseq))continue;
     char rb=reference[qp],ob="=ACMGRSVTWYHKDBN"[bam_seqi(seq,qp)];
+    if(anchors) {
+      if(!evidence_base_passes(ob,qual[qp],config.min_baseq) || qual[qp]==255) continue;
+      const auto qr=query_molecule_ranks(b,qp);
+      const int five=route.route==MoleculeRoute::merged?(reverse?n-qp:qp+1):molecule_distance5(route,rp);
+      const int three=route.route==MoleculeRoute::merged?(reverse?qp+1:n-qp):molecule_distance3(route,rp);
+      const bool contributes=InteriorVotes::eligible(qual[qp],five,three,qr.first,qr.second);
+      if(collect) {
+        if(contributes) (*anchors)[rp].add(ob);
+        continue;
+      }
+      auto it=anchors->find(rp);
+      if(it==anchors->end()) continue;
+      rb=it->second.held_out(ob,contributes);
+      if(rb=='N') continue;
+    }
     const char raw=rb, seen=ob;
     if(reverse){rb=complement(rb);ob=complement(ob);}
     if(!evidence_base_passes(ob,qual[qp],config.min_baseq))continue;
@@ -1333,12 +1350,16 @@ bool compute_damage_analysis(const std::string &bam_file, DamageAnalysis &analys
       std::string name(hdr->target_name[current]);
       auto it=accumulators.find(name);
       if(it==accumulators.end())it=accumulators.emplace(name,DamageAccumulator(config.max_position)).first;
+      std::unordered_map<int,InteriorVotes> anchors;
+      if(config.independent_calibration) select_calibration_families(records,routes);
+      for(int pass=config.independent_calibration?0:1;pass<=1;++pass)
       for(size_t i=0;i<records.size();++i)if(routes[i].selected) {
         if(routes[i].route==MoleculeRoute::merged && !config.genotype_extraction) {
           process_alignment_damage(records[i],hdr,accumulators,config,contig_filter);continue;
         }
         const bam1_t* owner=routes[i].route==MoleculeRoute::pair&&!routes[i].leader?records[routes[i].mate]:nullptr;
-        process_molecule_damage(records[i],routes[i],owner,it->second,config,ref_to_query,reference,name);
+        process_molecule_damage(records[i],routes[i],owner,it->second,config,ref_to_query,reference,name,
+                                config.independent_calibration?&anchors:nullptr,pass==0);
       }
       for(auto* r:records)bam_destroy1(r);records.clear();
     };

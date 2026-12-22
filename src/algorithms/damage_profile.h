@@ -58,6 +58,7 @@ struct DamageComputeConfig {
   double min_zp = 0;
   bool require_zp = false;
   bool genotype_extraction = false;
+  bool independent_calibration = false;
   std::function<bool(const std::string&, int)> include_site;
   std::function<void(const std::string&, int, char, char, int, int, int, bool, bool)> observe_site;
 };

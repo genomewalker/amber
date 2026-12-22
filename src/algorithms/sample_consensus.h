@@ -34,7 +34,7 @@ struct Options {
   std::set<std::string> replicate_samples{"S17", "S13", "S16"};
   int threads=1;
   bool contig_parallel=true;
-  bool joint_genotype=false;
+  bool joint_genotype=false, independent_damage=false, terminal_recovery=false;
 };
 struct Input {
   std::string library, sample;
@@ -359,6 +359,45 @@ inline MixedReview review_mixture(const Decision &pool,
   return {interior_corroboration ? "recovered_interior" : "recovered", strong, true};
 }
 
+// Conservative additional rescue for a library veto. Require evidence
+// against the configured minor fraction, not a significance test at a
+// boundary. Any competing interior observation disqualifies this rescue.
+inline MixedReview review_terminal(const Decision& pool,
+                                   const std::vector<Decision>& calls,
+                                   const std::vector<size_t>& members,
+                                   double minor) {
+  if(!pool.library_mixed || pool.mixed || pool.discordant ||
+     (pool.row.flags & library_likelihood_conflict) || pool.genotype_reason!="PASS" ||
+     pool.masked!='N' || members.size()<3 || !pool.unanimous_interior ||
+     pool.interior!=pool.unmasked || !(pool.row.posterior>=.99) ||
+     (pool.unmasked!='C' && pool.unmasked!='G')) return {};
+  const int base=pool.unmasked=='C'?1:2, alt=base==1?3:0;
+  size_t strong=0;
+  double log_ratio=0;
+  bool saw_alternate=false;
+  for(size_t j:members){
+    const auto& lib=calls.at(j);
+    if(!lib.evidence || lib.unmasked!=pool.unmasked ||
+       (lib.genotype_reason!="PASS" && lib.genotype_reason!="likelihood_mixed") ||
+       !(lib.row.posterior>=.99) || lib.interior_depth<1) return {};
+    if(lib.unanimous_interior && lib.interior==pool.unmasked) ++strong;
+    for(const auto& o:lib.evidence->observations) {
+      if(!o.count) continue;
+      if(o.observed_base!=base) {
+        const int expected=((base==1)^bool(o.flags&16))?1:2;
+        if(o.interior || o.observed_base!=alt || (o.flags&128) ||
+           ((o.flags>>2)&3)!=expected) return {};
+        saw_alternate=true;
+      }
+      const double p=o.probability[base],q=o.probability[alt];
+      if(!(p>0)) return {};
+      log_ratio+=o.count*std::log(p/((1-minor)*p+minor*q));
+    }
+  }
+  if(strong<2 || !saw_alternate || !(log_ratio>=std::log(10.0)))return {};
+  return {"recovered_terminal",strong,true};
+}
+
 inline uint8_t state(const Decision &d) {
   auto pos = std::string("NACGT").find(d.masked);
   return uint8_t(pos) | ((d.mixed || d.library_mixed) ? 8 : 0) |
@@ -372,6 +411,8 @@ struct Entity {
   std::string id, sample, kind;
   std::ofstream unmasked, masked, table, mask;
   std::ofstream strict, audit;
+  bool terminal_recovery=false;
+  double minor=.2;
   std::string strict_sequence;
   std::vector<uint8_t> states;
   std::string sequence, masked_sequence;
@@ -384,6 +425,8 @@ struct Entity {
                   size_t member_count=1)
       : id(std::move(i)), sample(std::move(s)), kind(std::move(k)) {
     directory=dir;
+    terminal_recovery=options.terminal_recovery;
+    minor=options.minor;
     fs::create_directories(dir);
     unmasked = output(dir / "all_consensus.fa");
     masked = output(dir / (id + "_masked.fa"));
@@ -436,7 +479,11 @@ struct Entity {
                    const std::vector<size_t> &members) {
     if (audit.is_open()) {
       strict_sequence += d.masked;
-      const auto review = review_mixture(d, calls, members);
+      auto review = review_mixture(d, calls, members);
+      if(terminal_recovery && !review.recovered) {
+        auto extra=review_terminal(d,calls,members,minor);
+        if(extra.recovered) review=extra;
+      }
       if (review.recovered) {
         d.masked = d.row.called = d.unmasked;
         d.row.flags &= ~table_uncalled;

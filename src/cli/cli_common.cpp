@@ -198,6 +198,8 @@ CLICommand make_deconvolve_command() {
         {"--library-id", "ID", "Library id for single-BAM assignment mode"},
         {"--sample-id", "ID", "Sample group for single-BAM assignment mode"},
         {"--min-zp", "P", "Step A primary fragem posterior threshold [0,1]; 0 still requires valid tags"},
+        {"--independent-damage", "", "Calibrate on other endpoint families' interior bases and write separate mismatch counts (experimental)"},
+        {"--terminal-recovery", "", "Review end-only alternatives in pools of >=3 libraries (requires independent damage and joint genotype)"},
         {"--joint-genotype", "", "Weight damage genotype emissions by ZP and test cross-library allele conflict (requires --damage-genotype)"},
         {"--genotype-oxidation", "", "Fit library-specific G>T and C>A rates on held-out-contig training folds"},
         {"--interior-veto", "SCOPE", "Interior rescue scope: raw-ctga, ta, off (default)"},

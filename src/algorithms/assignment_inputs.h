@@ -539,6 +539,8 @@ workflow(const std::vector<std::string> &args,
       return args[i];
     };
     if(a=="--interior-veto") {auto v=value();if(v!="off"&&v!="ta"&&v!="raw-ctga")throw std::runtime_error("invalid interior veto scope");sample_options.interior_veto=v;forward.insert(forward.end(),{a,v});}
+    else if(a=="--independent-damage") {sample_options.independent_damage=true;forward.push_back(a);}
+    else if(a=="--terminal-recovery") {sample_options.terminal_recovery=true;}
     else if(a=="--joint-genotype") {sample_options.joint_genotype=true;forward.push_back(a);}
     else if(a=="--genotype-oxidation") forward.push_back(a);
     else if(a=="--damage-genotype") {sample_options.genotype=true;sample_options.mixed=true;forward.push_back(a);}
@@ -648,6 +650,10 @@ workflow(const std::vector<std::string> &args,
                               "--fixed-damage") == forward.end())
     throw std::runtime_error("--split-halves requires --fixed-damage; floor is "
                              "conditional on shared estimation");
+  if (sample_options.independent_damage && !sample_options.genotype)
+    throw std::runtime_error("--independent-damage requires --damage-genotype");
+  if (sample_options.terminal_recovery && !(sample_options.independent_damage && sample_options.joint_genotype))
+    throw std::runtime_error("--terminal-recovery requires --independent-damage and --joint-genotype");
   if (sample_options.joint_genotype && !sample_options.genotype)
     throw std::runtime_error("--joint-genotype requires --damage-genotype");
   if (sample_options.report &&
@@ -685,6 +691,13 @@ workflow(const std::vector<std::string> &args,
       throw std::runtime_error(
           "single-BAM assignment requires --bam --library-id --sample-id");
     libs.push_back({library, sample, fs::canonical(bam)});
+  }
+  if (sample_options.terminal_recovery) {
+    std::map<std::string, size_t> by_sample;
+    for (const auto& lib : libs) ++by_sample[lib.sample];
+    if (std::none_of(by_sample.begin(), by_sample.end(),
+                     [](const auto& item) { return item.second >= 3; }))
+      throw std::runtime_error("--terminal-recovery requires a pool of at least three libraries");
   }
   if (global_profile.empty() != global_profile_sha.empty())
     throw std::runtime_error(
