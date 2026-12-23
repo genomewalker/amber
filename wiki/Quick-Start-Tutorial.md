@@ -4,7 +4,7 @@ This tutorial walks through binning a metagenomic assembly with AMBER, from a BA
 
 ## Prerequisites
 
-- AMBER built with LibTorch (CPU or GPU) — see the [README installation section](../README.md#installation)
+- AMBER built with LibTorch (CPU or GPU). See the [README installation section](https://github.com/genomewalker/amber/blob/main/README.md#installation)
 - [CheckM2](https://github.com/chklovski/CheckM2) for bin validation
 - A sorted, indexed BAM file of reads mapped to assembled contigs
 
@@ -27,7 +27,7 @@ samtools flagstat mapped.sorted.bam
 
 For a co-assembly, keep one indexed BAM per library. Repeat `--bam` in
 the binning command. Save multi-placement alignments for [fragment
-reassignment and joint calling](Co-assembly.md), which use a separate
+reassignment and joint calling](Co-assembly), which use a separate
 BAM per library and a sample manifest.
 
 ## Step 2: Single run
@@ -55,9 +55,11 @@ amber bin \
 
 ---
 
-## Step 3: Multiple runs and consensus (recommended)
+## Step 3: Combine several runs
 
-Vary the encoder seed while keeping the clustering seed fixed. This is an example of a sensitivity check.
+Runs that start the neural network from different random seeds can bin a few
+contigs differently. Run several, keeping the clustering seed fixed, and
+combine them with `amber resolve`, which keeps the groupings the runs agree on.
 
 ```bash
 for seed in 42 7 123; do
@@ -122,15 +124,15 @@ amber damage \
 Compare terminal frequencies with internal positions in the same library.
 Check how many eligible bases support each estimate before interpreting a curve.
 
-## Step 6 (optional) — Call a consensus
+## Step 6 (optional): call a consensus
 
 ```bash
 amber deconvolve --contigs assembly/final.contigs.fa --bam mapped.sorted.bam \
     --output calls --write-position-stats --threads 16
 ```
 
-Read [Output formats](Output-Formats.md) before interpreting the two mixture
-components. For multiple libraries, see the [manifest example](Command-Reference.md#amber-deconvolve).
+Read [Output formats](Output-Formats) before interpreting the two mixture
+components. For multiple libraries, see the [manifest example](Command-Reference#amber-deconvolve).
 
 ## Troubleshooting
 
@@ -141,4 +143,4 @@ components. For multiple libraries, see the [manifest example](Command-Reference
 
 ### `amber bin requires LibTorch support`
 - Rebuild with `-DAMBER_USE_TORCH=ON -DCMAKE_PREFIX_PATH=$CONDA_PREFIX`
-- See the [README](../README.md#installation)
+- See the [README](https://github.com/genomewalker/amber/blob/main/README.md#installation)

@@ -1,5 +1,10 @@
 # Co-assembly, placement and joint consensus
 
+In a co-assembly, reads from several sequencing libraries are assembled
+together. This page explains how AMBER keeps the libraries apart: during
+binning, when deciding where a read that matches several contigs belongs,
+and when combining libraries into one consensus.
+
 Use one reference sequence dictionary per assembly. Keep the libraries separate.
 A library is a BAM with its own alignment and error process. A sample is the
 set of libraries that you explicitly choose to call together. The same FASTA
@@ -30,40 +35,41 @@ uses maxima across views. Keep `--legacy-encode-scaler` for reproducing
 the older view-zero scaling.
 
 AMBER pools counts per contig before calculating the 20 [damage
-features](aDNA-Features.md). For `S ≥ 2` it also appends a seven-element
-vector for each library. For one contig of length B, let k_sh and n_sh
-be the observed substitutions and eligible opportunities in library s and
-channel h. The four channels are 5′ C→T at positions 1 and 2, then 3′ G→A
+features](aDNA-Features). For $S \ge 2$ it also appends a seven-element
+vector for each library. For one contig of length $B$, let $k_{sh}$ and $n_{sh}$
+be the observed substitutions and eligible opportunities in library $s$ and
+channel $h$. The four channels are 5′ C→T at positions 1 and 2, then 3′ G→A
 at positions 1 and 2. Pooling uses the raw counts across libraries.
 
-```text
-f_h = Σ_s k_sh / Σ_s n_sh                   (0 if the denominator is 0)
-f̃_sh = (k_sh + 10 f_h) / (n_sh + 10)
-m̃_s = (Σ_r m_sr + 5 m_pool) / (N_s + 5)
-d_s(w) = Σ_r w_sr b_sr / B
-v_s = (f̃_s1, f̃_s2, f̃_s3, f̃_s4, ln(1+d_s(p))/5, ln(1+d_s(1−p))/5, m̃_s/150)
+```math
+\begin{aligned}
+f_h &= \frac{\sum_s k_{sh}}{\sum_s n_{sh}} \quad (0 \text{ if the denominator is } 0) \\
+\tilde f_{sh} &= \frac{k_{sh} + 10 f_h}{n_{sh} + 10} \\
+\tilde m_s &= \frac{\sum_r m_{sr} + 5  m_\text{pool}}{N_s + 5} \\
+d_s(w) &= \frac{1}{B}\sum_r w_{sr}  b_{sr} \\
+v_s &= \left(\tilde f_{s1},\ \tilde f_{s2},\ \tilde f_{s3},\ \tilde f_{s4},\ \tfrac{1}{5}\ln\left(1+d_s(p)\right),\ \tfrac{1}{5}\ln\left(1+d_s(1-p)\right),\ \tilde m_s/150\right)
+\end{aligned}
 ```
 
-N_s counts eligible alignments r. Their length feature m_sr uses positive
+$N_s$ counts eligible alignments $r$. Their length feature $m_{sr}$ uses positive
 `TLEN` below 10,000 for paired records without the second-mate flag and
-query length otherwise. The pooled mean m_pool uses that same rule. A
+query length otherwise. The pooled mean $m_\text{pool}$ uses that same rule. A
 fragment-length distribution requires a separate count of physical pairs.
-For the two soft depth features, b_sr is the alignment's reference span
-and p_sr the estimated probability of damage. The pooled coverage features
-instead use hard thresholds on p_sr and the length feature m_sr.
+For the two soft depth features, $b_{sr}$ is the alignment's reference span
+and $p_{sr}$ the estimated probability of damage. The pooled coverage features
+instead use hard thresholds on $p_{sr}$ and the length feature $m_{sr}$.
 
 With the standard damage and CGR blocks enabled, the default clustering input is
 
-```text
-x = [encoder output (128), pooled damage (20), v_1/√S, …, v_S/√S, CGR (9)]
-embedding = x / ‖x‖₂
+```math
+x = \left[\text{encoder output (128)},\ \text{pooled damage (20)},\ \frac{v_1}{\sqrt S},\ \dots,\ \frac{v_S}{\sqrt S},\ \text{CGR (9)}\right],\qquad \text{embedding} = \frac{x}{\|x\|_2}
 ```
 
-One library omits the v blocks (157 dimensions). Three libraries give
+One library omits the $v$ blocks (157 dimensions). Three libraries give
 142 encoder inputs and 178 clustering dimensions. The optional
-`--logcov-weight W` adds S robust log-depth coordinates after normalisation
-for S ≥ 2. Each uses ln((N_s + 0.5)/B), centred by the library median,
-scaled by its robust spread and weighted by `W N_s / ((N_s+10)√S)`.
+`--logcov-weight W` adds $S$ robust log-depth coordinates after normalisation
+for $S \ge 2$. Each uses $\ln\left((N_s + 0.5)/B\right)$, centred by the library median,
+scaled by its robust spread and weighted by $W N_s / \left((N_s+10)\sqrt S\right)$.
 The augmented vector is normalised again.
 
 Coverage and damage have different record filters. Coverage mode `all`
@@ -71,11 +77,16 @@ can include secondary records. `--coverage-weight primary` and
 `--coverage-weight zp` change the coverage pass. The damage pass excludes
 secondary records independently. The optional `--edge-mismatch-penalty`
 uses pooled first-position terminal counts and tetranucleotide composition.
-Each discrepancy above its z threshold of 3 multiplies the edge by exp(−3).
-Both discrepancies together give exp(−6). The penalty changes graph weights
+Each discrepancy above its $z$ threshold of 3 multiplies the edge by $e^{-3}$.
+Both discrepancies together give $e^{-6}$. The penalty changes graph weights
 before clustering. It does not impose a post hoc taxonomic exclusion.
 
 ## Native fragment reassignment
+
+A read can match several contigs almost equally well, for example when
+related strains share a gene. `amber reassign` estimates the probability
+that each candidate place is the right one. It uses the whole library to
+learn which contigs are more abundant.
 
 ```bash
 amber reassign --bam lib1.placements.bam --out lib1.weighted.bam \
@@ -101,11 +112,10 @@ The MD cursor indexes qualities directly, including on clipped or gapped
 alignments. This reproduces the reference fast path and is a limitation
 when MD and query positions diverge.
 
-For Phred quality Q, set e = 10^(−Q/10). Missing qualities use Q20 and
-values above 93 are capped at Q93. A match contributes ln(clip(1−e,
-0.0001, 0.9999)), a mismatch ln(max(e, 10⁻¹⁰)/3) and each deletion
+For Phred quality $Q$, set $e = 10^{-Q/10}$. Missing qualities use Q20 and
+values above 93 are capped at Q93. A match contributes $\ln \mathrm{clip}(1-e,\ 0.0001,\ 0.9999)$, a mismatch $\ln\left(\max(e, 10^{-10})/3\right)$ and each deletion
 base encountered before the cursor reaches the query end contributes
-−6.907755279. The record score is `ZS`. The placement score `ZF` sums
+$-6.907755279$. The record score is `ZS`. The placement score `ZF` sums
 the two mate scores, or equals `ZS` for a single record.
 
 AMBER groups records by exact query name. It pairs each candidate first
@@ -115,37 +125,49 @@ that fragment. With `--keep-orphan-mates` and no complete or single-end
 placement anywhere in the BAM for that name, it uses alternatives of one
 mate, preferring the first. The output clears the orphan's mate coordinates,
 proper-pair flag and template length and sets the mate-unmapped flag.
-See [output tags](Output-Formats.md#fragment-placements).
+See [output tags](Output-Formats#fragment-placements).
 
 ### Mixture fit
 
-For fragment i, placement a on contig c(a) has score s_ia. Each contig with
-an eligible placement initially has weight 1/K for K such contigs. The
-unassigned component u starts with weight 0.05. Its score is the highest
-placement score for the fragment minus two. Include it once per fragment
-in the following sums, with c(u) = u.
+In short, each contig gets an abundance weight. The probability of a
+placement is proportional to that weight times how well the read matches
+there. The weights are re-estimated until they settle. An extra
+"unassigned" option takes reads that fit nowhere well.
 
-```text
-s_iu = max_a s_ia − 2
-Z_i = Σ_a θ_c(a) exp(s_ia)
-r_ia = θ_c(a) exp(s_ia) / Z_i
-θ′_j ∝ 0.01 + Σ_i Σ_{a:c(a)=j} clip(r_ia, 10⁻¹², 0.999)
+For fragment $i$, placement $a$ on contig $c(a)$ has score $s_{ia}$. Each contig with
+an eligible placement initially has weight $1/K$ for $K$ such contigs. The
+unassigned component $u$ starts with weight 0.05. Its score is the highest
+placement score for the fragment minus two. Include it once per fragment
+in the following sums, with $c(u) = u$.
+
+```math
+\begin{aligned}
+s_{iu} &= \max_a s_{ia} - 2 \\
+Z_i &= \sum_a \theta_{c(a)} \exp(s_{ia}) \\
+r_{ia} &= \frac{\theta_{c(a)} \exp(s_{ia})}{Z_i} \\
+\theta'_j &\propto 0.01 + \sum_i \sum_{a: c(a)=j} \mathrm{clip}\left(r_{ia},\ 10^{-12},\ 0.999\right)
+\end{aligned}
 ```
 
 Updates normalise all components together. From iteration three the solver
 uses SQUAREM with backtracking. Starting at iteration five it stops when
-both |Δℓ|/max(1, |ℓ|) ≤ 10⁻⁶ and ‖Δθ_contigs‖₂ ≤ 10⁻³, where ℓ is the mean
-of ln Z_i. At iteration 50 it reports the convergence flag and writes the
+both $|\Delta\ell|/\max(1, |\ell|) \le 10^{-6}$ and $\|\Delta\theta_\text{contigs}\|_2 \le 10^{-3}$, where $\ell$ is the mean
+of $\ln Z_i$. At iteration 50 it reports the convergence flag and writes the
 current result. Check this flag.
 
-For output, exclude u, set π_j proportional to θ_j^0.7 across contigs and
-compute q_ia proportional to max(π_c(a), 10⁻¹²) exp(s_ia) across the
-placements of i. A sole candidate gets `ZP=1`. For multiple candidates,
-discard q_ia below 10⁻⁶ and cap each retained probability at 0.999.
+For output, exclude $u$, set $\pi_j \propto \theta_j^{0.7}$ across contigs and
+compute $q_{ia} \propto \max(\pi_{c(a)}, 10^{-12}) \exp(s_{ia})$ across the
+placements of $i$. A sole candidate gets `ZP=1`. For multiple candidates,
+discard $q_{ia}$ below $10^{-6}$ and cap each retained probability at 0.999.
 There is no subsequent renormalisation. Both mates receive the same `ZP`
 and `ZF`. A value of one can reflect a lack of supplied alternatives.
 
 ## Joint calling
+
+To call one consensus base from several libraries, AMBER multiplies the
+evidence from each library. Reads that are probably misplaced count for
+less. If the libraries clearly support different bases, the site is masked
+instead of being forced to one answer.
 
 Index the reassigned BAMs and list them in a manifest, one library per row.
 
@@ -177,21 +199,23 @@ command does not promote alternative hits to primary.
 
 With `--damage-genotype`, each contig is held out of its own damage training
 fold. The library-specific likelihood can include C→A and G→T oxidation
-alongside deamination. For an observed base in library s on molecule r,
-let P_sr(g) denote the error- and damage-adjusted likelihood under candidate
-base g. After mate overlap suppression, `--joint-genotype` mixes each
-likelihood with its four-base mean using placement probability z_sr.
+alongside deamination. For an observed base in library $s$ on molecule $r$,
+let $P_{sr}(g)$ denote the error- and damage-adjusted likelihood under candidate
+base $g$. After mate overlap suppression, `--joint-genotype` mixes each
+likelihood with its four-base mean using placement probability $z_{sr}$.
 
-```text
-e_sr(g) = z_sr P_sr(g) + (1−z_sr) Σ_h P_sr(h)/4
-L_s(g) = ∏_r e_sr(g)
-P(g | observations) = ∏_s L_s(g) / Σ_h ∏_s L_s(h)
-BF_independent/shared = [∏_s (Σ_g L_s(g)/4)] / [Σ_g (∏_s L_s(g))/4]
+```math
+\begin{aligned}
+e_{sr}(g) &= z_{sr} P_{sr}(g) + (1-z_{sr}) \tfrac{1}{4}\sum_h P_{sr}(h) \\
+L_s(g) &= \prod_r e_{sr}(g) \\
+P(g \mid \text{observations}) &= \frac{\prod_s L_s(g)}{\sum_h \prod_s L_s(h)} \\
+\mathrm{BF}_\text{independent/shared} &= \frac{\prod_s \left(\tfrac{1}{4}\sum_g L_s(g)\right)}{\tfrac{1}{4}\sum_g \prod_s L_s(g)}
+\end{aligned}
 ```
 
-The sums over g and h range over A, C, G and T with uniform priors.
+The sums over $g$ and $h$ range over A, C, G and T with uniform priors.
 A call must pass the posterior threshold (default 0.99), depth, mixture
-and applicable interior checks. A likelihood ratio ≥100 in favour of
+and applicable interior checks. A likelihood ratio $\ge 100$ in favour of
 independent library alleles masks the site. Empty libraries contribute no
 allele preference. With at least three libraries, the mixed-library review
 can restore a dominant call only when two strong libraries agree and the
@@ -209,7 +233,7 @@ python testing/reassign_parity.py build/amber /path/to/fragem --sample subset.ba
 ```
 
 The second command compares the header, record order, flags, coordinates,
-qualities, scores and tags, allowing absolute error at most 10⁻⁶ in `ZP`.
+qualities, scores and tags, allowing absolute error at most $10^{-6}$ in `ZP`.
 Use the same indexed subset in both programs. Subsetting changes the global
 mixture and cannot reproduce a full-library fit. Exact-name ordering in
 C++ differs from the Rust hash order, so floating-point reduction order can

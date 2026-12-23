@@ -1,10 +1,10 @@
 ## AMBER Wiki
 
-- [Home](Home.md)
-- [Quick Start Tutorial](Quick-Start-Tutorial.md)
-- [Co-assembly and joint calling](Co-assembly.md)
-- [Methods and Model](Methods-and-Model.md)
-- [aDNA Features](aDNA-Features.md)
-- [Command Reference](Command-Reference.md)
-- [Output Formats](Output-Formats.md)
+- [Home](Home)
+- [Quick Start Tutorial](Quick-Start-Tutorial)
+- [Co-assembly and joint calling](Co-assembly)
+- [Methods and Model](Methods-and-Model)
+- [aDNA Features](aDNA-Features)
+- [Command Reference](Command-Reference)
+- [Output Formats](Output-Formats)
 

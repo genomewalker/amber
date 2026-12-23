@@ -1,20 +1,26 @@
 # AMBER — Ancient Metagenomic BinnER
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](../LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/genomewalker/amber/blob/main/LICENSE)
 
-AMBER groups contigs from ancient metagenomes using sequence composition,
-coverage and terminal DNA damage. It also supports consensus calling from
-one or more alignment files.
+AMBER sorts the pieces of an assembled metagenome into draft genomes. This
+step is called binning. A metagenome is DNA sequenced from a whole community,
+such as the microbes in a sediment core. Assembly joins the reads into longer
+sequences called contigs, but it does not say which contigs come from the same
+organism.
 
-## Wiki pages
+AMBER groups contigs using three kinds of evidence: the base composition of
+each contig, how many reads cover it, and the damage that old DNA collects at
+the ends of its molecules. Contigs from one ancient genome tend to agree on
+all three. AMBER can also call a consensus sequence from the reads while
+allowing for that damage, and it can combine several sequencing libraries.
 
-- [Quick Start Tutorial](Quick-Start-Tutorial.md) — binning and quality assessment
-- [Co-assembly and joint calling](Co-assembly.md) — library features, reassignment and genotype likelihoods
-- [Methods and Model](Methods-and-Model.md) — damage model math, contrastive loss, Leiden quality refinement, EM deconvolution
-- [aDNA Features](aDNA-Features.md) — single-library and pooled features
-- [Command Reference](Command-Reference.md) — common commands and options
-- [Output Formats](Output-Formats.md) — bin archives, consensus calls and damage reports
+## Where to start
+
+- To bin one dataset from start to finish, follow the [Quick Start Tutorial](Quick-Start-Tutorial).
+- For several libraries from one assembly, read [Co-assembly and joint calling](Co-assembly).
+- For how each step works, with the formulas, read [Methods and Model](Methods-and-Model) and [aDNA Features](aDNA-Features).
+- To look up an option or an output file, use the [Command Reference](Command-Reference) and [Output Formats](Output-Formats).
 
 ---
 
-See the [installation instructions](../README.md#installation) for the LibTorch build required by `amber bin`.
+See the [installation instructions](https://github.com/genomewalker/amber/blob/main/README.md#installation) for the LibTorch build required by `amber bin`.
