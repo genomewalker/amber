@@ -278,46 +278,6 @@ CLICommand make_deconvolve_command() {
     return cmd;
 }
 
-CLICommand make_chimera_command() {
-    CLICommand cmd;
-    cmd.name = "chimera";
-    cmd.description = "Detect chimeric contigs and misassemblies using multi-signal analysis.";
-    cmd.description_extra = {
-        "",
-        "Combines coverage discontinuities, GC shifts, alignment quality, damage patterns,",
-        "and fractal complexity to distinguish true chimeras from biological features.",
-    };
-
-    cmd.options = {
-        {"--contigs", "FILE", "Input contigs FASTA file", "", true},
-        {"--bam", "FILE", "BAM file (reads mapped to contigs)", "", true},
-        {"--chimera-action", "X", "Handle chimeras: split (default), remove, or keep"},
-        {"--damage-positions", "N", "Positions from read ends for damage analysis", "15"},
-        {"--library-type", "TYPE", "Library prep type: ds (double-stranded) or ss (single-stranded)"},
-        {"--min-confidence", "N", "Minimum confidence to report breakpoint", "0.5"},
-        {"--min-length", "N", "Minimum contig length to analyze", "1000"},
-        {"--no-fasta", "", "Skip writing cleaned FASTA output"},
-        {"--output", "DIR", "Output directory", "current directory"},
-        {"--threads", "N", "Number of threads", "1"},
-        {"-v, --verbose", "", "Enable verbose output"},
-        {"-h, --help", "", "Show this help message"},
-    };
-
-    cmd.outputs = {
-        {"chimeras.tsv", "Detected breakpoints with evidence scores"},
-        {"contig_flags.tsv", "Per-contig chimera classification"},
-        {"chimera_stats.tsv", "Summary statistics"},
-        {"cleaned.fa", "Contigs with chimeras handled per --chimera-action"},
-    };
-
-    cmd.examples = {
-        "amber chimera --contigs bins/bin_0.fa --bam reads.bam --output results/",
-        "amber chimera --contigs bins/bin_0.fa --bam reads.bam --chimera-action remove",
-    };
-
-    return cmd;
-}
-
 CLICommand make_embed_command() {
     CLICommand cmd;
     cmd.name = "embed";

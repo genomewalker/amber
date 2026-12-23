@@ -39,7 +39,6 @@ test:
     - amber deconvolve --help
     - amber resolve --help
     - amber damage --help
-    - amber chimera --help
 
 about:
   home: https://github.com/genomewalker/amber

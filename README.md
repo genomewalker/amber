@@ -117,7 +117,7 @@ AMBER filters pairs by this fraction, weights retained edges by embedding simila
 - HTSlib ≥ 1.15
 - Eigen3
 - OpenMP
-- HMMER3 (`hmmsearch` in PATH) and FragGeneScan, for marker detection in `amber bin` and `amber seeds`
+- HMMER3 (`hmmsearch` in PATH) and FragGeneScan, for marker detection in `amber bin`
 - OpenSSL, when building `amber bin`
 
 Clone [AMBER](https://github.com/genomewalker/amber) and enter the repository. Then create the base environment. Install PyTorch separately for binning as shown below.
@@ -251,8 +251,6 @@ amber damage \
 | `amber resolve` | Consensus binning from multiple runs on one assembly |
 | `amber deconvolve` | Estimate read mixture weights and call consensus sequences |
 | `amber damage` | Compute per-bin aDNA damage statistics from BAM |
-| `amber seeds` | Generate SCG marker seeds for binning |
-| `amber chimera` | Detect chimeric contigs using multi-signal analysis |
 
 For subcommand help: `amber <command> --help`
 

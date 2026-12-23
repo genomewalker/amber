@@ -213,15 +213,12 @@ set(AMBER_CORE_SOURCES
     src/main.cpp
     src/cli/cli_common.cpp
     src/cli/cmd_deconvolve.cpp
-    src/cli/cmd_chimera.cpp
-    src/cli/cmd_seeds.cpp
     src/cli/cmd_resolve.cpp
     src/cli/cmd_damage.cpp
     src/cli/cmd_reassign.cpp
     src/reassign/em.cpp
     src/reassign/bam.cpp
     src/seeds/seed_generator.cpp
-    src/chimera.cpp
     src/algorithms/fractal_features.cpp
     src/algorithms/kmer_features.cpp
     src/algorithms/coverage_features.cpp
@@ -229,7 +226,6 @@ set(AMBER_CORE_SOURCES
     src/algorithms/damage_profile.cpp
     src/algorithms/sequence_utils.cpp
     src/algorithms/pca.cpp
-    src/algorithms/chimera_detector.cpp
     src/algorithms/ref_reader.cpp
     src/algorithms/parallel_coverage.cpp
     src/deconvolve.cpp

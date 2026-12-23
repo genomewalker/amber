@@ -80,21 +80,6 @@ struct PolishConfig {
     bool deconv_full_likelihood = true; // Use full read likelihood (matches + mismatches)
 };
 
-// Chimera detection configuration
-struct ChimeraConfig {
-    std::string contigs_file;
-    std::string bam_file;
-    std::string output_dir = ".";
-    int min_length = 1000;
-    int damage_positions = DEFAULT_DAMAGE_POSITIONS;
-    double min_confidence = 0.5;
-    int threads = 1;
-    bool verbose = false;
-    std::string library_type;
-    std::string chimera_action = "split";
-    bool write_fasta = true;
-};
-
 }  // namespace amber
 
 #endif  // AMBER_CONFIG_HPP

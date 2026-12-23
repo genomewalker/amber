@@ -62,9 +62,7 @@ struct CLICommand {
 
 // Command definitions
 CLICommand make_deconvolve_command();
-CLICommand make_chimera_command();
 CLICommand make_embed_command();
 CLICommand make_bin_command();
-CLICommand make_seeds_command();
 
 }  // namespace amber
