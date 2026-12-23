@@ -11,7 +11,7 @@ amber bin --contigs assembly.fa --bam reads.bam --output run1
 Repeat `--bam` for each library mapped to a common co-assembly. All BAMs
 must use that assembly's sequence names and coordinates. Alternatively use
 `--bams FILE` with one path per line and an optional tab-separated label.
-Labels must be unique. See the [co-assembly model](Co-assembly).
+Labels must be unique. See the [co-assembly model](Co-assembly.md).
 
 | Option | Use |
 | --- | --- |
@@ -51,7 +51,7 @@ samtools index weighted.bam
 
 Supply an indexed coordinate-sorted BAM with MD tags and a new output
 path. Retain the alternative placements on the entire assembly. Repeat
-per library. The command writes [placement tags](Output-Formats#fragment-placements).
+per library. The command writes [placement tags](Output-Formats.md#fragment-placements).
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
@@ -93,7 +93,7 @@ lib2	pool	lib2.bam
 | `--write-position-stats` | Write per-position evidence to `position_stats.tsv`. |
 
 These switches have dependencies. For joint calling, use the complete
-[polishing example](Co-assembly#polishing-command).
+[polishing example](Co-assembly.md#polishing-command).
 
 ## amber damage
 
@@ -103,4 +103,4 @@ Use an indexed BAM and a directory of bin FASTAs.
 amber damage --bam reads.bam --bins resolved --output damage.tsv
 ```
 
-See [Output formats](Output-Formats) for the corresponding files.
+See [Output formats](Output-Formats.md) for the corresponding files.

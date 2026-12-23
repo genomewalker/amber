@@ -35,7 +35,7 @@ uses maxima across views. Keep `--legacy-encode-scaler` for reproducing
 the older view-zero scaling.
 
 AMBER pools counts per contig before calculating the 20 [damage
-features](aDNA-Features). For $S \ge 2$ it also appends a seven-element
+features](aDNA-Features.md). For $S \ge 2$ it also appends a seven-element
 vector for each library. For one contig of length $B$, let $k_{sh}$ and $n_{sh}$
 be the observed substitutions and eligible opportunities in library $s$ and
 channel $h$. The four channels are 5′ C→T at positions 1 and 2, then 3′ G→A
@@ -125,7 +125,7 @@ that fragment. With `--keep-orphan-mates` and no complete or single-end
 placement anywhere in the BAM for that name, it uses alternatives of one
 mate, preferring the first. The output clears the orphan's mate coordinates,
 proper-pair flag and template length and sets the mate-unmapped flag.
-See [output tags](Output-Formats#fragment-placements).
+See [output tags](Output-Formats.md#fragment-placements).
 
 ### Mixture fit
 

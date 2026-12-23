@@ -7,7 +7,7 @@ the idea in plain words and then gives the formulas the code uses.
 
 Post-mortem deamination converts cytosine to uracil, which is sequenced as thymine. It occurs mostly in the single-stranded overhangs at fragment ends, giving a gradient of C→T substitutions at 5′ ends and (in double-stranded libraries) complementary G→A substitutions at 3′ ends [Briggs et al. 2007]. The binning decay feature describes the first five positions at each end.
 For the substitution rate $r$ at distance $p$ (outermost position zero), the
-fitted curve is $r(p) = 0.01 + d e^{-\lambda p}$. The [feature definitions](aDNA-Features)
+fitted curve is $r(p) = 0.01 + d e^{-\lambda p}$. The [feature definitions](aDNA-Features.md)
 give the smoothing and fit. The consensus caller estimates separate error
 profiles for each library.
 
@@ -39,9 +39,9 @@ evidence. The weights describe the fitted signal and do not date molecules.
 
 AMBER computes depth and depth variance for every library, pools damage
 counts by contig and appends the library-specific blocks to the learned
-representation. See [library features](Co-assembly#library-features) for
+representation. See [library features](Co-assembly.md#library-features) for
 the shrinkage estimators, depth channels and normalisation. The per-read
-damage weight above and the [placement probability](Co-assembly#mixture-fit)
+damage weight above and the [placement probability](Co-assembly.md#mixture-fit)
 answer different questions.
 
 ## Encoder and graph
@@ -104,7 +104,7 @@ For each encoder restart, AMBER constructs an HNSW neighbour graph
 vectors these are twice the cosine distances. The edge
 weight is $\exp(-d/b)$, where $d$ is that squared distance and $b$ is
 `--bandwidth`. Marker overlap and the
-optional [edge mismatch penalty](Co-assembly#library-features) modify
+optional [edge mismatch penalty](Co-assembly.md#library-features) modify
 the graph before Leiden clustering [Traag et al. 2019].
 
 `--resolution` sets the resolution. AMBER runs Leiden once for each of
@@ -169,13 +169,13 @@ each.
 
 AMBER estimates a mixture of two components using terminal base observations. The optional length model adds fragment-length evidence. The E-step estimates component probabilities given the observations. The M-step updates the mixture fraction and, unless `--fixed-damage` is enabled, the damage parameters.
 
-A high posterior for the component labelled `ancient` indicates support under this model. It does not establish a date. See the [polishing command](Co-assembly#polishing-command) for a consensus across all molecules.
+A high posterior for the component labelled `ancient` indicates support under this model. It does not establish a date. See the [polishing command](Co-assembly.md#polishing-command) for a consensus across all molecules.
 
 ## Damage in the assembly sequence
 
 If a reference carries T at a site where the original base was C, a deaminated read carrying T matches the reference. An undamaged C then appears as a T→C mismatch. Genuine variation and mapping errors can also produce this pattern. There is no universal frequency cutoff for an assembly error.
 
-With `--damage-genotype`, AMBER estimates damage profiles from other contigs and evaluates the base evidence at the site. Uncertain positions can remain masked. The separate `--independent-damage` diagnostic uses interior observations as a reference to check terminal mismatches. Inspect the counts and denominators in [the output files](Output-Formats).
+With `--damage-genotype`, AMBER estimates damage profiles from other contigs and evaluates the base evidence at the site. Uncertain positions can remain masked. The separate `--independent-damage` diagnostic uses interior observations as a reference to check terminal mismatches. Inspect the counts and denominators in [the output files](Output-Formats.md).
 
 ---
 
@@ -194,8 +194,8 @@ with the tool version, database and selected model.
 
 ## Reassignment and joint base calls
 
-[Fragment reassignment](Co-assembly#native-fragment-reassignment) estimates
-competing placements within a library. [Joint calling](Co-assembly#joint-calling)
+[Fragment reassignment](Co-assembly.md#native-fragment-reassignment) estimates
+competing placements within a library. [Joint calling](Co-assembly.md#joint-calling)
 uses the resulting placement weights in its emissions, combines libraries
 within a sample, and tests for conflicting alleles.
 

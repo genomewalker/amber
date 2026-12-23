@@ -1,6 +1,6 @@
 # AMBER — Ancient Metagenomic BinnER
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/genomewalker/amber/blob/main/LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](../LICENSE)
 
 AMBER sorts the pieces of an assembled metagenome into draft genomes. This
 step is called binning. A metagenome is DNA sequenced from a whole community,
@@ -16,11 +16,11 @@ allowing for that damage, and it can combine several sequencing libraries.
 
 ## Where to start
 
-- To bin one dataset from start to finish, follow the [Quick Start Tutorial](Quick-Start-Tutorial).
-- For several libraries from one assembly, read [Co-assembly and joint calling](Co-assembly).
-- For how each step works, with the formulas, read [Methods and Model](Methods-and-Model) and [aDNA Features](aDNA-Features).
-- To look up an option or an output file, use the [Command Reference](Command-Reference) and [Output Formats](Output-Formats).
+- To bin one dataset from start to finish, follow the [Quick Start Tutorial](Quick-Start-Tutorial.md).
+- For several libraries from one assembly, read [Co-assembly and joint calling](Co-assembly.md).
+- For how each step works, with the formulas, read [Methods and Model](Methods-and-Model.md) and [aDNA Features](aDNA-Features.md).
+- To look up an option or an output file, use the [Command Reference](Command-Reference.md) and [Output Formats](Output-Formats.md).
 
 ---
 
-See the [installation instructions](https://github.com/genomewalker/amber/blob/main/README.md#installation) for the LibTorch build required by `amber bin`.
+See the [installation instructions](../README.md#installation) for the LibTorch build required by `amber bin`.

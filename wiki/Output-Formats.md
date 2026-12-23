@@ -15,7 +15,7 @@ Files vary by version, options and input. Read the header of each TSV.
 | `smiley_plot_rates.tsv` | `bin` writes one row per contig with `ct_5p_0` and `ga_3p_0` as the outermost positions. `resolve` writes one row per bin and position, starting at 1. |
 
 The `bin` rates include pseudocounts. At zero opportunities the value
-is 0.5. Use [the counts and rate definition](aDNA-Features) to
+is 0.5. Use [the counts and rate definition](aDNA-Features.md) to
 distinguish a missing observation from a measured substitution.
 
 A bin identifier is insufficient to join reports from different runs.
@@ -37,7 +37,7 @@ BAM separately. The command retains the original primary/secondary flags.
 | `ZF` | f | Placement score shared by mates, or `ZS` for one record. |
 | `ZU` | Z | With `--keep-orphan-mates`, `pair`, `single-mate` or `single-end`. |
 
-See the [placement model](Co-assembly#mixture-fit) before counting records.
+See the [placement model](Co-assembly.md#mixture-fit) before counting records.
 An alternative alignment is another candidate for the same fragment.
 
 ## Consensus and damage
@@ -65,4 +65,4 @@ amplitude and an observed terminal fraction measure different quantities.
 The amplitude limits in `damage_model.tsv` use an approximate normal
 interval based on the reported standard error.
 
-See the [command reference](Command-Reference) for the relevant options.
+See the [command reference](Command-Reference.md) for the relevant options.

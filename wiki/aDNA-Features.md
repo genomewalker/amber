@@ -13,7 +13,7 @@ training, so the network does not change them.
 
 The encoder learns from 136 composition coordinates and two coverage
 coordinates per library. AMBER appends the following 20 pooled features
-to the learned vector. The [co-assembly guide](Co-assembly) gives
+to the learned vector. The [co-assembly guide](Co-assembly.md) gives
 the additional dimensions for multiple BAMs.
 
 ## Damage profile (10 dims)
@@ -95,7 +95,7 @@ $1/\left(1 + (4000/L)^{4/\ln 10}\right)$ for a contig of $L$ bp, which is 0.5 at
 
 The default graph uses L2 normalisation of each concatenated vector.
 For $S \ge 2$, the seven coordinates per library precede the CGR block.
-See the [library feature equations](Co-assembly#library-features).
+See the [library feature equations](Co-assembly.md#library-features).
 
 ## Summary table for one library
 
